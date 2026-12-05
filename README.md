@@ -2,166 +2,144 @@
 
 ![Bedrock Node Tunnel](logo.jpg)
 
-**Bedrock Node Tunnel** is a 100% Vanilla Minecraft Bedrock Dedicated Server (`transport=nethernet`) WebRTC UDP + TCP tunneling client with a **Raw UDP Fast-Lane**. Host your Bedrock server behind Starlink, CGNAT, or strict routers without WaterdogPE, Geyser, or wiped player XUIDs/inventories.
+**Bedrock Node Tunnel** is a 100% open-source Minecraft Bedrock Dedicated Server (`transport=nethernet`, 1 TCP + 4 UDP) and GeyserMC Crossplay (1 TCP + 1 UDP) tunneling client with a **Raw UDP Fast-Lane**. Host your Bedrock server behind Starlink, CGNAT, or strict routers without WaterdogPE, port forwarding, or wiped player XUIDs/inventories.
 
 * 🌐 **Get Your Free Tunnel & Ports:** [https://bedrocknode.net](https://bedrocknode.net)
-* 💬 **Join Our Discord:** [https://discord.gg/Fcq2yCjQnV](https://discord.gg/Fcq2yCjQnV)
 * 💻 **Official Repository:** [https://github.com/stonercraft420/BedrockNodeTunnel](https://github.com/stonercraft420/BedrockNodeTunnel)
+* 💬 **Community & Support Discord:** [https://discord.gg/Fcq2yCjQnV](https://discord.gg/Fcq2yCjQnV)
 
----
-
-## 🔍 Why Is This Repository Open-Source?
-We believe server hosts should never have to run mystery `.exe` or binary files on their machines. This repository contains the complete source code (`client.go`) for `nethernet-client`:
-* **Zero File or System Access:** Only forwards traffic between the Bedrock Node Tunnel regional hubs (`US`, `TX`, `UK`, `BR`, `ASIA`) and your local Bedrock server (`127.0.0.1:19132` + local WebRTC UDP ports).
-* **Single Official Dependency:** Uses only the standard Go library and `github.com/hashicorp/yamux`. Release builds are statically linked (`CGO_ENABLED=0`) and verified via `SHA256SUMS`.
+### 🛡️ Security & Privacy
+* **Zero File or System Access:** Only forwards traffic between the Bedrock Node Tunnel regional hubs (`US`, `TX`, `CALI`, `UK`, `BR`, `ASIA`, `OC`, plus any future hubs auto-discovered via `/api/nodes`) and your local Minecraft server (`127.0.0.1:19132` + local WebRTC UDP ports).
+* **Open Source & Reproducible:** Every release includes `SHA256SUMS` and can be self-compiled from `client.go` in 60 seconds.
 
 > 🔒 **Security & Official Support Notice:** Always make sure your install URLs and downloads point to `stonercraft420/BedrockNodeTunnel`. We cannot verify, audit, or provide support for scripts or binaries hosted on third-party forks, which may fall behind on critical protocol updates.
 
 ---
 
-## 🚀 Quick Start (Windows & Linux)
+## 🪟 Windows Quick Install / Update (PowerShell)
 
-### Option A: Windows Quick Start (PowerShell or Pre-Built `.exe`)
+Run this one-liner in PowerShell to install or update `nethernet-client` to the latest release (preserves your saved token and region settings):
 
-**1. One-Line PowerShell Installer / Updater (Windows 10/11):**
-Open PowerShell and run:
 ```powershell
 irm https://raw.githubusercontent.com/stonercraft420/BedrockNodeTunnel/main/install.ps1 | iex
 ```
 
-**2. Direct `.exe` Download (Alternative):**
-Download `nethernet-client.exe` from [https://bedrocknode.net](https://bedrocknode.net) (or the [Releases](../../releases) tab) and double-click it.
-* *Note: If Windows SmartScreen says "Windows protected your PC", click **More info** -> **Run anyway**.*
+Or download `nethernet-client.exe` directly from [https://bedrocknode.net](https://bedrocknode.net) (or the [Releases](../../releases) tab) and double-click it.
 
-**3. Link Your Tunnel:**
+### First-Time Setup
 1. Run `nethernet-client` in PowerShell (or double-click `nethernet-client.exe`).
 2. Click the **Claim Link** shown in the console to link the tunnel to your free account at [https://bedrocknode.net](https://bedrocknode.net).
-3. Copy the 4 `server.properties` lines shown on your dashboard into your Bedrock Dedicated Server and restart `bedrock_server.exe`.
+3. Copy the 4 `server.properties` lines (or Geyser `config.yml` block) shown on your dashboard into your server and restart it.
 
 ---
 
-### Option B: Linux Quick Start (Ubuntu, Debian, Arch, Any Distro)
+## 🐧 Linux Quick Install / Update (Ubuntu, Debian, Arch, Raspberry Pi)
 
-#### 1. One-Line Auto-Installer & Updater (Recommended)
-Works on any `x86_64` (`amd64`) or `aarch64` (`arm64`) Linux distribution, verifies the `SHA256SUMS` checksum automatically, and sets up a per-user `systemd` service:
+Install or update `nethernet-client` and set up the user-level `systemd` background service:
 
-* **Fresh Install (or Update to Latest Release):**
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/stonercraft420/BedrockNodeTunnel/main/install.sh | bash
-  ```
+```bash
+curl -fsSL https://raw.githubusercontent.com/stonercraft420/BedrockNodeTunnel/main/install.sh | bash
+```
 
-* **Explicit Update Command:**
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/stonercraft420/BedrockNodeTunnel/main/install.sh | bash -s -- update
-  ```
+Update an existing installation:
+```bash
+curl -fsSL https://raw.githubusercontent.com/stonercraft420/BedrockNodeTunnel/main/install.sh | bash -s -- update
+```
 
-* **First Run (Claim Your Tunnel):**
-  ```bash
-  ~/.local/bin/nethernet-client
-  ```
-  *(Once you claim your tunnel link in the terminal, press `Ctrl+C` and start the background service below.)*
+Run interactively to claim your tunnel or attach to a running background session:
+```bash
+~/.local/bin/nethernet-client
+```
 
----
-
-#### 2. Managing the Linux Background Service (`systemd`)
+### Managing the Linux Background Service (`systemd`)
 If you installed via `install.sh` or the `.deb` package, the client is configured as a user-level `systemd` service (`bedrocknode-tunnel.service`):
 
-* **Enable auto-start on boot and start immediately:**
-  ```bash
-  systemctl --user enable --now bedrocknode-tunnel.service
-  ```
+```bash
+# Start in the background AND auto-start on boot (recommended):
+systemctl --user enable --now bedrocknode-tunnel.service
 
-* **Keep tunnel running after closing SSH (Required for headless Linux servers):**
-  ```bash
-  sudo loginctl enable-linger "$USER"
-  ```
+# Keep running after closing SSH (important for headless Linux / VPS / Raspberry Pi):
+sudo loginctl enable-linger $USER
 
-* **Check tunnel status:**
-  ```bash
-  systemctl --user status bedrocknode-tunnel.service
-  ```
+# Check service status:
+systemctl --user status bedrocknode-tunnel.service
 
-* **View live tunnel logs (see your assigned public address or debug issues):**
-  ```bash
-  journalctl --user -u bedrocknode-tunnel.service -f
-  ```
+# View live background logs (Ctrl + C to exit):
+journalctl --user -u bedrocknode-tunnel.service -f
 
-* **Restart or stop the tunnel:**
-  ```bash
-  systemctl --user restart bedrocknode-tunnel.service
-  systemctl --user stop bedrocknode-tunnel.service
-  ```
+# Restart or stop the service:
+systemctl --user restart bedrocknode-tunnel.service
+systemctl --user stop bedrocknode-tunnel.service
 
----
+# Attach to the live interactive dashboard while running in the background (Ctrl + C to detach):
+nethernet-client
+```
 
-#### 3. Uninstalling or Clean Reinstalling (Linux)
+### Uninstall (Linux)
+Remove the binary and service (keeps your saved token):
+```bash
+curl -fsSL https://raw.githubusercontent.com/stonercraft420/BedrockNodeTunnel/main/install.sh | bash -s -- uninstall
+```
 
-* **Uninstall client (keeps your saved tunnel token and node settings):**
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/stonercraft420/BedrockNodeTunnel/main/install.sh | bash -s -- uninstall
-  ```
-
-* **Complete Uninstall / Purge (removes client AND wipes saved token/configs):**
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/stonercraft420/BedrockNodeTunnel/main/install.sh | bash -s -- uninstall --purge-data
-  ```
+Remove everything including saved tokens and config:
+```bash
+curl -fsSL https://raw.githubusercontent.com/stonercraft420/BedrockNodeTunnel/main/install.sh | bash -s -- uninstall --purge-data
+```
 
 ---
 
-#### 4. Manual Package / Binary Installation (Linux Alternatives)
-If you prefer not to use the one-line installer script, download the packages from the [Releases](../../releases/latest) page:
+## 📦 Manual Installation (Packages & Standalone Binaries)
 
-* **Debian / Ubuntu / Raspberry Pi OS (`.deb`):**
+* **Debian / Ubuntu (`amd64`):**
   ```bash
-  sudo apt install ./bedrocknode-tunnel_1.3_amd64.deb
+  sudo apt install ./bedrocknode-tunnel_1.4.2_amd64.deb
   ```
-
-* **Arch Linux (`PKGBUILD`):**
-  Download `PKGBUILD` and the source tarball into one folder, then run:
+* **Debian / Ubuntu / Raspberry Pi (`arm64`):**
   ```bash
-  makepkg -si
+  sudo apt install ./bedrocknode-tunnel_1.4.2_arm64.deb
   ```
-
-* **Standalone Linux Binary (Direct Download):**
+* **Standalone Linux Binary (`amd64`):**
   ```bash
   sudo curl -fsSL https://github.com/stonercraft420/BedrockNodeTunnel/releases/latest/download/nethernet-client-linux-amd64 -o /usr/local/bin/nethernet-client && sudo chmod +x /usr/local/bin/nethernet-client
   ```
-
----
-
-## 🧰 Linux Troubleshooting & Fallbacks
-
-* **"Text File Busy" / Service Running During Manual Update:**
+  *(Swap `amd64` for `arm64` on Raspberry Pi / ARM Linux servers.)*
+* **Arch Linux / Manjaro:**
+  Download `PKGBUILD` and `bedrocknode-tunnel-1.4.2.tar.gz` into the same folder and run:
+  ```bash
+  makepkg -si
+  ```
+* **Troubleshooting a Busy Binary on Linux:**
   If a manual install cannot overwrite the binary while it is running in the background, stop the user service and kill any existing process first:
   ```bash
   systemctl --user stop bedrocknode-tunnel.service 2>/dev/null; killall nethernet-client 2>/dev/null
   ```
-
-* **Clearing Broken `.deb` Package States (From Older v1.2 Builds):**
-  If `apt` complains about a broken package header or merge list from an older `.deb` file, clear the package state and remove the corrupt `.deb` file before installing v1.3+:
+  If `dpkg` was interrupted previously:
   ```bash
   sudo dpkg --remove --force-remove-reinstreq bedrocknode-tunnel 2>/dev/null
   ```
 
 ---
 
-## 🛠️ Build or Run From Source Yourself
-If you prefer to compile the client yourself from source:
+## ⚙️ Useful Client Flags
 
-1. Install [Go 1.21+](https://go.dev/dl/).
-2. Clone this repository:
-   ```bash
-   git clone https://github.com/stonercraft420/BedrockNodeTunnel.git
-   cd BedrockNodeTunnel
-   ```
-3. Run directly or build a binary:
-   ```bash
-   go run client.go
-   # OR build an executable:
-   go build -o nethernet-client client.go
-   ```
+```bash
+nethernet-client --help                       # Show all available flags
+nethernet-client -version                     # Print installed version
+nethernet-client -reset-token                 # Clear saved token and claim a new one
+nethernet-client -node CALI                   # Connect to a specific hub (US, TX, CALI, UK, BR, ASIA, OC)
+nethernet-client -nodes US,TX,CALI            # Connect to multiple hubs simultaneously
+nethernet-client -nodes all                   # Connect to all active hubs
+nethernet-client -local-http 127.0.0.1:19134  # Forward to a custom local Bedrock port
+```
 
-### Useful CLI Flags
-* `-version` — Prints the current client version.
-* `-reset-token` — Forgets the saved tunnel token and generates a new claim link.
-* `-token <value>` — Authenticates using a specific token directly (skips the interactive claim step).
+* **Saved Token Priority:** Local folder next to `nethernet-client` (`bedrocknode-token.txt`, checked first — ideal for multi-region & Task Scheduler) → `~/.config/bedrocknode-tunnel/bedrocknode-token.txt` (Linux) or `%AppData%\bedrocknode-tunnel\bedrocknode-token.txt` (Windows).
+
+---
+
+## 🛠️ Build From Source
+
+```bash
+git clone https://github.com/stonercraft420/BedrockNodeTunnel.git
+cd BedrockNodeTunnel
+go build -ldflags "-s -w" -o nethernet-client client.go
+```
