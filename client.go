@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -19,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,7 +46,7 @@ const (
 	handshakeHint        = 5
 )
 
-var version = "v1.4.0"
+var version = "v1.4.2"
 
 var (
 	errInvalidToken        = errors.New("invalid auth token rejected by server")
@@ -77,6 +80,7 @@ type ExtraTunnelInfo struct {
 type TunnelDisplay struct {
 	Slot       int
 	RegionCode string
+	PublicIP   string
 	Name       string
 	ServerType string
 	PublicPort int
@@ -91,6 +95,7 @@ type RegionStatus struct {
 	Code        string
 	Name        string
 	ControlAddr string
+	PublicIP    string
 	State       string
 	FastLaneOn  bool
 	ConnectedAt time.Time
@@ -102,6 +107,7 @@ type ConsoleDashboard struct {
 	State         string
 	HubName       string
 	HubAddr       string
+	BaseIP        string
 	AlreadyMsg    string
 	LatestVersion string
 	FastLaneOn    bool
@@ -305,6 +311,69 @@ func (d *ConsoleDashboard) SetState(state, hubName, hubAddr string, fastLane boo
 	d.Render()
 }
 
+func (d *ConsoleDashboard) InitRegions(targets []TokenTarget) {
+	d.mu.Lock()
+	if d.Regions == nil {
+		d.Regions = make(map[string]*RegionStatus)
+	}
+	d.MultiRegion = len(targets) > 1
+	d.RegionOrder = nil
+	for _, t := range targets {
+		host, _, err := net.SplitHostPort(t.ControlAddr)
+		if err != nil {
+			host = t.ControlAddr
+		}
+		d.RegionOrder = append(d.RegionOrder, t.Code)
+		d.Regions[t.Code] = &RegionStatus{
+			Code:        t.Code,
+			Name:        t.Label,
+			ControlAddr: t.ControlAddr,
+			PublicIP:    strings.TrimSpace(host),
+			State:       "CONNECTING",
+		}
+	}
+	if d.MultiRegion {
+		d.HubName = fmt.Sprintf("0 / %d Regional Hubs Online", len(targets))
+	}
+	d.mu.Unlock()
+	d.Render()
+}
+
+func (d *ConsoleDashboard) GetRewriteIPs(regionCode string) ([]string, string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	var targetIP string
+	if rs, ok := d.Regions[regionCode]; ok {
+		targetIP = rs.PublicIP
+	}
+	if targetIP == "" {
+		return nil, ""
+	}
+
+	var oldIPs []string
+	seen := make(map[string]bool)
+	addOld := func(ip string) {
+		ip = strings.TrimSpace(ip)
+		if ip == "" || ip == targetIP || seen[ip] {
+			return
+		}
+		seen[ip] = true
+		oldIPs = append(oldIPs, ip)
+	}
+	if d.BaseIP != "" {
+		addOld(d.BaseIP)
+	}
+	if d.MultiRegion {
+		for _, code := range d.RegionOrder {
+			if rs := d.Regions[code]; rs != nil {
+				addOld(rs.PublicIP)
+			}
+		}
+	}
+	return oldIPs, targetIP
+}
+
 func (d *ConsoleDashboard) UpdateRegionState(code, name, ctrlAddr, state string, fastLane bool) {
 	d.mu.Lock()
 	if d.Regions == nil {
@@ -312,7 +381,11 @@ func (d *ConsoleDashboard) UpdateRegionState(code, name, ctrlAddr, state string,
 	}
 	rs, exists := d.Regions[code]
 	if !exists {
-		rs = &RegionStatus{Code: code, Name: name, ControlAddr: ctrlAddr}
+		host, _, err := net.SplitHostPort(ctrlAddr)
+		if err != nil {
+			host = ctrlAddr
+		}
+		rs = &RegionStatus{Code: code, Name: name, ControlAddr: ctrlAddr, PublicIP: strings.TrimSpace(host)}
 		d.Regions[code] = rs
 		d.RegionOrder = append(d.RegionOrder, code)
 	}
@@ -321,6 +394,11 @@ func (d *ConsoleDashboard) UpdateRegionState(code, name, ctrlAddr, state string,
 	}
 	if ctrlAddr != "" {
 		rs.ControlAddr = ctrlAddr
+		if rs.PublicIP == "" {
+			if host, _, err := net.SplitHostPort(ctrlAddr); err == nil {
+				rs.PublicIP = host
+			}
+		}
 	}
 	if state == "ONLINE" && rs.State != "ONLINE" {
 		rs.ConnectedAt = time.Now()
@@ -333,26 +411,37 @@ func (d *ConsoleDashboard) UpdateRegionState(code, name, ctrlAddr, state string,
 	rs.State = state
 
 	if d.MultiRegion {
-		anyOnline := false
+		onlineCount := 0
+		alreadyCount := 0
+		connectingCount := 0
 		anyFast := false
 		for _, r := range d.Regions {
-			if r.State == "ONLINE" {
-				anyOnline = true
+			switch r.State {
+			case "ONLINE":
+				onlineCount++
 				if d.ConnectedAt.IsZero() {
 					d.ConnectedAt = r.ConnectedAt
 				}
+			case "ALREADY_ACTIVE":
+				alreadyCount++
+			case "CONNECTING":
+				connectingCount++
 			}
 			if r.FastLaneOn {
 				anyFast = true
 			}
 		}
-		if anyOnline {
+		if onlineCount > 0 {
 			d.State = "ONLINE"
-		} else {
+		} else if len(d.Regions) > 0 && alreadyCount == len(d.Regions) {
+			d.State = "ALREADY_ACTIVE"
+		} else if connectingCount > 0 {
 			d.State = "CONNECTING"
+		} else {
+			d.State = "OFFLINE"
 		}
 		d.FastLaneOn = anyFast
-		d.HubName = fmt.Sprintf("%d Regional Hubs Active", len(d.Regions))
+		d.HubName = fmt.Sprintf("%d / %d Regional Hubs Online", onlineCount, len(d.Regions))
 		d.HubAddr = ""
 	}
 	d.mu.Unlock()
@@ -387,6 +476,18 @@ func (d *ConsoleDashboard) UpdateHandshakeTunnels(regionCode string, hs ServerHa
 	}
 	defaultLocal := d.LocalTCP
 
+	pubIP := strings.TrimSpace(hs.PublicIP)
+	if pubIP == "" {
+		if rs, ok := d.Regions[regionCode]; ok && rs.PublicIP != "" {
+			pubIP = rs.PublicIP
+		} else if h, _, err := net.SplitHostPort(d.HubAddr); err == nil {
+			pubIP = h
+		}
+	}
+	if rs, ok := d.Regions[regionCode]; ok && pubIP != "" {
+		rs.PublicIP = pubIP
+	}
+
 	var list []TunnelDisplay
 	if hs.TCPPort > 0 {
 		localAddr := defaultLocal
@@ -400,6 +501,7 @@ func (d *ConsoleDashboard) UpdateHandshakeTunnels(regionCode string, hs ServerHa
 		list = append(list, TunnelDisplay{
 			Slot:       1,
 			RegionCode: regionCode,
+			PublicIP:   pubIP,
 			Name:       pName,
 			ServerType: hs.ServerType,
 			PublicPort: hs.TCPPort,
@@ -424,6 +526,7 @@ func (d *ConsoleDashboard) UpdateHandshakeTunnels(regionCode string, hs ServerHa
 		list = append(list, TunnelDisplay{
 			Slot:       et.Slot,
 			RegionCode: regionCode,
+			PublicIP:   pubIP,
 			Name:       eName,
 			ServerType: et.ServerType,
 			PublicPort: et.TCPPort,
@@ -673,7 +776,7 @@ func (d *ConsoleDashboard) BuildFrame(footer string) string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	const boxW = 88
+	const boxW = 92
 	borderTop := "  " + cCyan + "╔" + strings.Repeat("═", boxW) + "╗" + cReset + "\n"
 	borderMid := "  " + cCyan + "╠" + strings.Repeat("═", boxW) + "╣" + cReset + "\n"
 	borderBot := "  " + cCyan + "╚" + strings.Repeat("═", boxW) + "╝" + cReset + "\n"
@@ -691,46 +794,68 @@ func (d *ConsoleDashboard) BuildFrame(footer string) string {
 	b.WriteString(padBoxLine(cBold+cWhite+titleLeft+strings.Repeat(" ", spaceBetween)+cCyan+titleRight+cReset, boxW))
 	b.WriteString(borderMid)
 
-	var statusBadge, uptimeStr string
-	switch d.State {
-	case "ONLINE":
-		statusBadge = cGreen + cBold + "● ONLINE" + cReset
+	upStr := "--"
+	if d.State == "ONLINE" && !d.ConnectedAt.IsZero() {
 		up := time.Since(d.ConnectedAt).Round(time.Second)
-		if d.ConnectedAt.IsZero() {
-			up = 0
+		upStr = fmt.Sprintf("%02dh %02dm %02ds", int(up.Hours()), int(up.Minutes())%60, int(up.Seconds())%60)
+	}
+
+	if d.MultiRegion && len(d.RegionOrder) > 0 {
+		onlineCount := 0
+		for _, code := range d.RegionOrder {
+			if rs := d.Regions[code]; rs != nil && rs.State == "ONLINE" {
+				onlineCount++
+			}
 		}
-		uptimeStr = fmt.Sprintf("%02dh %02dm %02ds", int(up.Hours()), int(up.Minutes())%60, int(up.Seconds())%60)
-	case "ALREADY_ACTIVE":
-		statusBadge = cYellow + cBold + "● ALREADY RUNNING (Active Elsewhere)" + cReset
-		uptimeStr = "Active on another machine or window"
-	case "CLAIM":
-		statusBadge = cYellow + cBold + "◐ ACTION REQUIRED — CLAIM YOUR TUNNEL IN BROWSER" + cReset
-		uptimeStr = "Waiting for account link..."
-	case "CONNECTING":
-		statusBadge = cYellow + cBold + "◐ CONNECTING..." + cReset
-		uptimeStr = "--"
-	default:
-		statusBadge = cRed + cBold + "● OFFLINE (Reconnecting...)" + cReset
-		uptimeStr = "--"
+		var clusterBadge string
+		switch d.State {
+		case "ONLINE":
+			clusterBadge = fmt.Sprintf("%s● %d / %d HUBS ONLINE%s  (Uptime: %s)", cGreen+cBold, onlineCount, len(d.RegionOrder), cReset, upStr)
+		case "ALREADY_ACTIVE":
+			clusterBadge = cYellow + cBold + "● ALREADY RUNNING (Active Elsewhere)" + cReset
+		case "CONNECTING":
+			clusterBadge = fmt.Sprintf("%s◐ CONNECTING TO %d REGIONAL HUBS...%s", cYellow+cBold, len(d.RegionOrder), cReset)
+		default:
+			clusterBadge = cRed + cBold + "● ALL HUBS OFFLINE (Reconnecting...)" + cReset
+		}
+		b.WriteString(padBoxLine(fmt.Sprintf("   %-15s :  %s", "CLUSTER STATUS", clusterBadge), boxW))
+	} else {
+		var statusBadge string
+		switch d.State {
+		case "ONLINE":
+			statusBadge = fmt.Sprintf("%s● ONLINE%s  (Uptime: %s)", cGreen+cBold, cReset, upStr)
+		case "ALREADY_ACTIVE":
+			statusBadge = cYellow + cBold + "● ALREADY RUNNING (Active Elsewhere)" + cReset
+		case "CLAIM":
+			statusBadge = cYellow + cBold + "◐ ACTION REQUIRED — CLAIM YOUR TUNNEL IN BROWSER" + cReset
+		case "CONNECTING":
+			statusBadge = cYellow + cBold + "◐ CONNECTING..." + cReset
+		default:
+			statusBadge = cRed + cBold + "● OFFLINE (Reconnecting...)" + cReset
+		}
+		hubDisplay := d.HubName
+		if d.HubAddr != "" && !strings.Contains(hubDisplay, d.HubAddr) {
+			hubDisplay = fmt.Sprintf("%s (%s)", d.HubName, d.HubAddr)
+		}
+		b.WriteString(padBoxLine(fmt.Sprintf("   %-15s :  %s", "TUNNEL STATUS", statusBadge), boxW))
+		b.WriteString(padBoxLine(fmt.Sprintf("   %-15s :  %s%s%s", "REGIONAL HUB", cWhite, hubDisplay, cReset), boxW))
 	}
 
-	hubDisplay := d.HubName
-	if d.HubAddr != "" && !strings.Contains(hubDisplay, d.HubAddr) {
-		hubDisplay = fmt.Sprintf("%s (%s)", d.HubName, d.HubAddr)
+	if d.State != "CLAIM" && d.State != "ALREADY_ACTIVE" {
+		inStr := formatBytes(d.BytesIn.Load())
+		outStr := formatBytes(d.BytesOut.Load())
+		activePlayers := d.ActiveUDP.Load()
+		b.WriteString(padBoxLine(fmt.Sprintf("   %-15s :  ↓ %-10s In  |  ↑ %-10s Out  |  %d Active UDP Streams", "LIVE TRAFFIC", inStr, outStr, activePlayers), boxW))
 	}
-
-	b.WriteString(padBoxLine(fmt.Sprintf("   %-16s :  %s", "TUNNEL STATUS", statusBadge), boxW))
-	b.WriteString(padBoxLine(fmt.Sprintf("   %-16s :  %s%s%s", "REGIONAL HUB", cWhite, hubDisplay, cReset), boxW))
-	b.WriteString(padBoxLine(fmt.Sprintf("   %-16s :  %s", "SESSION UPTIME", uptimeStr), boxW))
 	if d.LatestVersion != "" {
 		updateLine := fmt.Sprintf("Update %s available at https://bedrocknode.net", d.LatestVersion)
-		b.WriteString(padBoxLine(fmt.Sprintf("   %-16s :  %s%s%s", "UPDATE NOTICE", cYellow+cBold, updateLine, cReset), boxW))
+		b.WriteString(padBoxLine(fmt.Sprintf("   %-15s :  %s%s%s", "UPDATE NOTICE", cYellow+cBold, updateLine, cReset), boxW))
 	}
 	b.WriteString(borderMid)
 
 	switch d.State {
 	case "CLAIM":
-		b.WriteString(padBoxLine(fmt.Sprintf("   CLAIM CODE       :  %s%s%s", cYellow+cBold, d.ClaimCode, cReset), boxW))
+		b.WriteString(padBoxLine(fmt.Sprintf("   CLAIM CODE      :  %s%s%s", cYellow+cBold, d.ClaimCode, cReset), boxW))
 		b.WriteString(padBoxLine("   Open your closest regional dashboard to link this tunnel:", boxW))
 		for _, link := range d.ClaimLinks {
 			b.WriteString(padBoxLine("   "+cCyan+link+cReset, boxW))
@@ -741,19 +866,53 @@ func (d *ConsoleDashboard) BuildFrame(footer string) string {
 		if noticeLine == "" {
 			noticeLine = "You already have your Bedrock Node running on another machine"
 		}
-		b.WriteString(padBoxLine(fmt.Sprintf("   %s%-16s :  %s%s", cYellow+cBold, "NOTICE", noticeLine, cReset), boxW))
-		b.WriteString(padBoxLine("                       (or in another open tunnel window).", boxW))
-		b.WriteString(padBoxLine(fmt.Sprintf("   %s%-16s :  Close the other tunnel to switch it here, or%s", cWhite, "ACTION", cReset), boxW))
-		b.WriteString(padBoxLine(fmt.Sprintf("   %s                    close this window. Standing by quietly...%s", cWhite, cReset), boxW))
+		b.WriteString(padBoxLine(fmt.Sprintf("   %s%-15s :  %s%s", cYellow+cBold, "NOTICE", noticeLine, cReset), boxW))
+		b.WriteString(padBoxLine("                      (or in another open tunnel window).", boxW))
+		b.WriteString(padBoxLine(fmt.Sprintf("   %s%-15s :  Close the other tunnel to switch it here, or%s", cWhite, "ACTION", cReset), boxW))
+		b.WriteString(padBoxLine(fmt.Sprintf("   %s                   close this window. Standing by quietly...%s", cWhite, cReset), boxW))
 
 	default:
-		fastLaneBadge := cYellow + "◐ Connecting UDP Fast-Lane..." + cReset
-		if d.State != "ONLINE" {
-			fastLaneBadge = cRed + "● Standby" + cReset
-		} else if d.FastLaneOn {
-			fastLaneBadge = cGreen + cBold + "● ACTIVE" + cReset + " (WebRTC Bypassed TCP)"
+		type tunnelEntry struct {
+			RegionCode  string
+			RegionState string
+			FastLaneOn  bool
+			PublicIP    string
+			Tunnel      TunnelDisplay
 		}
-		b.WriteString(padBoxLine(fmt.Sprintf("   %-16s :  %s", "UDP FAST-LANE", fastLaneBadge), boxW))
+		type serverGroup struct {
+			Name       string
+			ServerType string
+			LocalAddr  string
+			Up         bool
+			Entries    []tunnelEntry
+		}
+
+		var groupOrder []string
+		groups := make(map[string]*serverGroup)
+		var pendingRegions []*RegionStatus
+
+		addEntry := func(e tunnelEntry) {
+			key := e.Tunnel.LocalAddr
+			if key == "" {
+				key = fmt.Sprintf("slot-%d", e.Tunnel.Slot)
+			}
+			g, ok := groups[key]
+			if !ok {
+				g = &serverGroup{
+					Name:       e.Tunnel.Name,
+					ServerType: e.Tunnel.ServerType,
+					LocalAddr:  e.Tunnel.LocalAddr,
+					Up:         e.Tunnel.Up,
+				}
+				groups[key] = g
+				groupOrder = append(groupOrder, key)
+			} else {
+				if e.Tunnel.Up {
+					g.Up = true
+				}
+			}
+			g.Entries = append(g.Entries, e)
+		}
 
 		if d.MultiRegion && len(d.RegionOrder) > 0 {
 			for _, code := range d.RegionOrder {
@@ -761,59 +920,120 @@ func (d *ConsoleDashboard) BuildFrame(footer string) string {
 				if rs == nil {
 					continue
 				}
-				rBadge := cRed + "● OFFLINE" + cReset
-				if rs.State == "ONLINE" {
-					if rs.FastLaneOn {
-						rBadge = cGreen + cBold + "● ONLINE (Fast-Lane)" + cReset
-					} else {
-						rBadge = cGreen + "● ONLINE" + cReset
-					}
-				} else if rs.State == "CONNECTING" {
-					rBadge = cYellow + "◐ CONNECTING" + cReset
+				if len(rs.Tunnels) == 0 {
+					pendingRegions = append(pendingRegions, rs)
+					continue
 				}
-				portNote := ""
-				if len(rs.Tunnels) > 0 {
-					var ps []string
-					for _, tn := range rs.Tunnels {
-						ps = append(ps, fmt.Sprintf(":%d->%s", tn.PublicPort, tn.LocalAddr))
+				for _, tn := range rs.Tunnels {
+					ip := tn.PublicIP
+					if ip == "" {
+						ip = rs.PublicIP
 					}
-					portNote = " " + cGray + "[" + strings.Join(ps, ", ") + "]" + cReset
+					addEntry(tunnelEntry{
+						RegionCode:  rs.Code,
+						RegionState: rs.State,
+						FastLaneOn:  rs.FastLaneOn,
+						PublicIP:    ip,
+						Tunnel:      tn,
+					})
 				}
-				b.WriteString(padBoxLine(fmt.Sprintf("   %-16s :  %s%s", "HUB "+rs.Code, rBadge, portNote), boxW))
 			}
 		} else if len(d.Tunnels) > 0 {
 			for _, tn := range d.Tunnels {
-				label := fmt.Sprintf("SERVER #%d", tn.Slot)
-				var sBadge string
-				if tn.Disabled {
-					sBadge = cYellow + "⏸ PAUSED" + cReset
-				} else if tn.Up {
-					sBadge = cGreen + cBold + "● RUNNING" + cReset
-				} else {
-					sBadge = cRed + "● NOT DETECTED" + cReset
+				code := tn.RegionCode
+				if code == "" {
+					code = "HUB"
+				}
+				ip := tn.PublicIP
+				if ip == "" {
+					if h, _, err := net.SplitHostPort(d.HubAddr); err == nil {
+						ip = h
+					}
+				}
+				addEntry(tunnelEntry{
+					RegionCode:  code,
+					RegionState: d.State,
+					FastLaneOn:  d.FastLaneOn,
+					PublicIP:    ip,
+					Tunnel:      tn,
+				})
+			}
+		}
+
+		formatHubState := func(state string, fastLane, paused bool) string {
+			if paused {
+				return cYellow + "■ PAUSED" + cReset + "   " + cGray + "(Dashboard)" + cReset
+			}
+			switch state {
+			case "ONLINE":
+				if fastLane {
+					return cGreen + cBold + "● ONLINE" + cReset + "   " + cGreen + "Fast-Lane UDP" + cReset
+				}
+				return cGreen + cBold + "● ONLINE" + cReset + "   " + cCyan + "Yamux Tunnel" + cReset
+			case "ALREADY_ACTIVE":
+				return cYellow + cBold + "● ACTIVE ELSEWHERE" + cReset
+			case "AUTH_ERROR":
+				return cRed + cBold + "● INVALID TOKEN" + cReset
+			case "CONNECTING":
+				return cYellow + "◐ CONNECTING..." + cReset
+			default:
+				return cRed + "● OFFLINE" + cReset + "  " + cGray + "(Reconnecting)" + cReset
+			}
+		}
+
+		if len(groupOrder) > 0 {
+			b.WriteString(padBoxLine(cBold+"   OWNED SERVERS & REGIONAL TUNNELS"+cReset, boxW))
+			for _, gk := range groupOrder {
+				g := groups[gk]
+				srvBadge := cRed + "● OFFLINE" + cReset
+				if g.Up {
+					srvBadge = cGreen + cBold + "● RUNNING" + cReset
 				}
 				typeTag := "BDS"
-				if strings.EqualFold(tn.ServerType, "geyser") {
+				if strings.EqualFold(g.ServerType, "geyser") {
 					typeTag = "Geyser"
 				}
-				info := fmt.Sprintf("%s  %s[%s]%s  Public :%d → %s",
-					sBadge, cCyan, typeTag, cReset, tn.PublicPort, tn.LocalAddr)
-				b.WriteString(padBoxLine(fmt.Sprintf("   %-16s :  %s", label, info), boxW))
+				b.WriteString(padBoxLine(fmt.Sprintf("   ▸ %s%s%s %s[%s]%s   %s  %s(%s)%s",
+					cBold+cWhite, g.Name, cReset, cCyan, typeTag, cReset, srvBadge, cGray, g.LocalAddr, cReset), boxW))
+
+				for _, e := range g.Entries {
+					addrStr := fmt.Sprintf("%s:%d", e.PublicIP, e.Tunnel.PublicPort)
+					udpStr := fmt.Sprintf("%d-%d", e.Tunnel.UDPStart, e.Tunnel.UDPEnd)
+					if e.Tunnel.UDPStart == e.Tunnel.UDPEnd {
+						udpStr = fmt.Sprintf("%d", e.Tunnel.UDPStart)
+					}
+					stStr := formatHubState(e.RegionState, e.FastLaneOn, e.Tunnel.Disabled)
+					b.WriteString(padBoxLine(fmt.Sprintf("     %s%-4s%s %-21s UDP %-11s │ %s",
+						cBold+cCyan, e.RegionCode, cReset, addrStr, udpStr, stStr), boxW))
+				}
 			}
-		} else {
+		} else if !d.MultiRegion {
 			serverBadge := cRed + "● NOT DETECTED" + cReset + fmt.Sprintf(" (Start server on %s)", d.LocalTCP)
 			if d.ServerUp {
 				serverBadge = cGreen + cBold + "● RUNNING" + cReset + fmt.Sprintf(" (%s)", d.LocalTCP)
 			}
-			b.WriteString(padBoxLine(fmt.Sprintf("   %-16s :  %s", "BEDROCK SERVER", serverBadge), boxW))
+			b.WriteString(padBoxLine(fmt.Sprintf("   %-15s :  %s", "BEDROCK SERVER", serverBadge), boxW))
+			fastLaneBadge := cYellow + "◐ Connecting UDP Fast-Lane..." + cReset
+			if d.State != "ONLINE" {
+				fastLaneBadge = cRed + "● Standby" + cReset
+			} else if d.FastLaneOn {
+				fastLaneBadge = cGreen + cBold + "● ACTIVE" + cReset + " (WebRTC Bypassed TCP)"
+			}
+			b.WriteString(padBoxLine(fmt.Sprintf("   %-15s :  %s", "UDP FAST-LANE", fastLaneBadge), boxW))
 		}
 
-		activePlayers := d.ActiveUDP.Load()
-		inStr := formatBytes(d.BytesIn.Load())
-		outStr := formatBytes(d.BytesOut.Load())
-
-		b.WriteString(padBoxLine(fmt.Sprintf("   %-16s :  %d Active Player UDP Streams", "UDP SESSIONS", activePlayers), boxW))
-		b.WriteString(padBoxLine(fmt.Sprintf("   %-16s :  ↓ %-12s In   |   ↑ %-12s Out", "LIVE TRAFFIC", inStr, outStr), boxW))
+		if len(pendingRegions) > 0 {
+			if len(groupOrder) > 0 {
+				b.WriteString(padBoxLine(cBold+"   PENDING / OFFLINE HUBS"+cReset, boxW))
+			} else {
+				b.WriteString(padBoxLine(cBold+"   REGIONAL HUB STATUS"+cReset, boxW))
+			}
+			for _, rs := range pendingRegions {
+				stStr := formatHubState(rs.State, rs.FastLaneOn, false)
+				b.WriteString(padBoxLine(fmt.Sprintf("     %s%-4s%s %-37s │ %s",
+					cBold+cCyan, rs.Code, cReset, rs.ControlAddr, stStr), boxW))
+			}
+		}
 	}
 
 	b.WriteString(borderMid)
@@ -978,6 +1198,80 @@ var defaultRegionNodes = []RegionNode{
 		WebURL:      "https://oceania.bedrocknode.net",
 		ControlAddr: "139.180.162.173:7000",
 	},
+	{
+		Code:        "CALI",
+		Name:        "North America West (California Hub)",
+		WebURL:      "https://cali.bedrocknode.net",
+		ControlAddr: "40.160.235.99:7000",
+	},
+}
+
+var (
+	liveNodesMu      sync.RWMutex
+	liveRegionNodes  []RegionNode
+	liveNodesFetched time.Time
+)
+
+func controlAddrFromWebURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	host := u.Hostname()
+	if host == "" {
+		return ""
+	}
+	return net.JoinHostPort(host, "7000")
+}
+
+func mergeRegionNodes(primary, fallback []RegionNode) []RegionNode {
+	var out []RegionNode
+	seen := make(map[string]bool)
+	add := func(n RegionNode) {
+		if n.ControlAddr == "" && n.WebURL != "" {
+			n.ControlAddr = controlAddrFromWebURL(n.WebURL)
+		}
+		if n.ControlAddr == "" || seen[n.ControlAddr] {
+			return
+		}
+		seen[n.ControlAddr] = true
+		out = append(out, n)
+	}
+	for _, n := range primary {
+		add(n)
+	}
+	for _, n := range fallback {
+		add(n)
+	}
+	return out
+}
+
+func fetchLiveNodes(forceRefresh bool) []RegionNode {
+	liveNodesMu.RLock()
+	cached := liveRegionNodes
+	fresh := len(cached) > 0 && time.Since(liveNodesFetched) < 5*time.Minute
+	liveNodesMu.RUnlock()
+
+	if !forceRefresh && fresh {
+		return mergeRegionNodes(cached, defaultRegionNodes)
+	}
+
+	client := &http.Client{Timeout: 2500 * time.Millisecond}
+	if resp, err := client.Get("https://bedrocknode.net/api/nodes"); err == nil {
+		if resp.StatusCode == http.StatusOK {
+			var remote []RegionNode
+			if json.NewDecoder(resp.Body).Decode(&remote) == nil && len(remote) > 0 {
+				liveNodesMu.Lock()
+				liveRegionNodes = remote
+				liveNodesFetched = time.Now()
+				liveNodesMu.Unlock()
+				cached = remote
+			}
+		}
+		resp.Body.Close()
+	}
+
+	return mergeRegionNodes(cached, defaultRegionNodes)
 }
 
 type rawPlayerKey struct {
@@ -1027,7 +1321,7 @@ func main() {
 		handshakeJSON   string
 	)
 
-	flag.StringVar(&nodeFlag, "node", "", "Region code (US, TX, UK, BR, ASIA, OC) or custom VPS domain/IP")
+	flag.StringVar(&nodeFlag, "node", "", "Region code (US, TX, CALI, UK, BR, ASIA, OC) or custom VPS domain/IP")
 	flag.StringVar(&nodesFlag, "nodes", "", "Comma-separated regions to connect simultaneously (e.g. US,TX,UK or all)")
 	flag.StringVar(&controlAddr, "control", "", "Bedrock Node Tunnel VPS control address (auto-detected across regions if empty)")
 	flag.StringVar(&webUrl, "web", "https://bedrocknode.net", "Bedrock Node Tunnel Web Dashboard URL")
@@ -1035,6 +1329,8 @@ func main() {
 	flag.StringVar(&localSignaling, "local-http", "127.0.0.1:19132", "Local Bedrock TCP target on Home PC")
 	flag.StringVar(&localUDPIP, "local-udp-ip", "", "Local LAN IP for Bedrock UDP (auto-detected if empty)")
 	flag.IntVar(&localUDPDefault, "local-udp-port", 47334, "Fallback local UDP port on Home PC")
+	var baseIPFlag string
+	flag.StringVar(&baseIPFlag, "base-ip", "", "Optional primary IP to rewrite in signaling (auto-detected across hubs if empty)")
 	flag.BoolVar(&resetToken, "reset-token", false, "Delete the saved tunnel token and claim a new one")
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
 	flag.BoolVar(&jsonMode, "json", false, "Output machine-readable JSON events to stdout (for CraftDroid / GUIs)")
@@ -1184,13 +1480,17 @@ func main() {
 
 	go serveLocalAttachViewers(lockLn)
 
+	if baseIPFlag != "" {
+		dash.mu.Lock()
+		dash.BaseIP = strings.TrimSpace(baseIPFlag)
+		dash.mu.Unlock()
+	}
+
 	dash.Logf("Starting Bedrock Node Tunnel %s (Local UDP IP: %s)", version, localUDPIP)
 
 	// Multi-region mode: either via multi-line bedrocknode-token.txt or -nodes flag
 	if targets := resolveMultiRegionTargets(nodesFlag, token); len(targets) > 1 {
-		dash.mu.Lock()
-		dash.MultiRegion = true
-		dash.mu.Unlock()
+		dash.InitRegions(targets)
 		dash.Logf("Multi-Region Mode: connecting to %d hubs simultaneously...", len(targets))
 		runMultiRegionClients(targets, localSignaling, localUDPIP, localUDPDefault)
 		return
@@ -1258,7 +1558,18 @@ func resolveMultiRegionTargets(nodesFlag, flagToken string) []TokenTarget {
 }
 
 func loadSavedMultiTokens() []TokenTarget {
-	for _, p := range candidateTokenPaths() {
+	var paths []string
+	if dir := exeDirectory(); dir != "" {
+		paths = append(paths, filepath.Join(dir, tokenSaveFile), filepath.Join(dir, "stoner-nodes.txt"))
+	}
+	paths = append(paths, tokenSaveFile, "stoner-nodes.txt")
+	if configDir, err := os.UserConfigDir(); err == nil && configDir != "" {
+		paths = append(paths, filepath.Join(configDir, "bedrocknode-tunnel", tokenSaveFile))
+	} else if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+		paths = append(paths, filepath.Join(homeDir, ".config", "bedrocknode-tunnel", tokenSaveFile))
+	}
+
+	for _, p := range paths {
 		data, err := os.ReadFile(p)
 		if err != nil {
 			continue
@@ -1271,19 +1582,27 @@ func loadSavedMultiTokens() []TokenTarget {
 				continue
 			}
 			ctrl, tok := splitOptionalNodeToken(line)
-			if ctrl == "" || !isValidToken(tok) || seen[ctrl] {
+			if ctrl == "" || !isValidToken(tok) || strings.Contains(strings.ToUpper(tok), "PASTE_") || seen[ctrl] {
 				continue
 			}
 			seen[ctrl] = true
 			info := resolveNodeInput(ctrl)
+			code := info.Code
+			if code == "CUSTOM" && strings.Contains(line, "|") {
+				prefix := strings.ToUpper(strings.TrimSpace(strings.SplitN(line, "|", 2)[0]))
+				if prefix != "" && len(prefix) <= 8 {
+					code = prefix
+				}
+			}
 			targets = append(targets, TokenTarget{
 				ControlAddr: ctrl,
 				Token:       tok,
 				Label:       info.Name,
-				Code:        info.Code,
+				Code:        code,
 			})
 		}
 		if len(targets) > 1 {
+			dash.Logf("Loaded %d regional tokens from %s", len(targets), p)
 			return targets
 		}
 	}
@@ -1300,6 +1619,8 @@ func resolveNodeInput(input string) RegionNode {
 	switch upper {
 	case "DALLAS", "TEXAS", "US-CENTRAL", "US-SOUTH":
 		upper = "TX"
+	case "CALIFORNIA", "CALI", "WEST", "US-WEST", "USW", "PALOALTO":
+		upper = "CALI"
 	case "LONDON", "EU", "EUROPE", "GB":
 		upper = "UK"
 	case "BRAZIL", "SA", "SOUTHA":
@@ -1312,10 +1633,10 @@ func resolveNodeInput(input string) RegionNode {
 		upper = "US"
 	}
 
-	for _, n := range defaultRegionNodes {
+	for _, n := range fetchLiveNodes(false) {
 		hostOnly := strings.TrimPrefix(strings.TrimPrefix(n.WebURL, "https://"), "http://")
 		ipOnly := strings.TrimSuffix(n.ControlAddr, ":7000")
-		if upper == n.Code || strings.EqualFold(clean, n.WebURL) || strings.EqualFold(clean, n.ControlAddr) ||
+		if strings.EqualFold(upper, n.Code) || strings.EqualFold(clean, n.WebURL) || strings.EqualFold(clean, n.ControlAddr) ||
 			strings.EqualFold(clean, hostOnly) || strings.EqualFold(clean, ipOnly) {
 			return n
 		}
@@ -1380,36 +1701,7 @@ func getActiveNodeList(customControl, customWeb string) []RegionNode {
 		}
 	}
 
-	var nodes []RegionNode
-	seenCtrl := make(map[string]bool)
-	addNode := func(n RegionNode) {
-		if n.ControlAddr == "" || seenCtrl[n.ControlAddr] {
-			return
-		}
-		seenCtrl[n.ControlAddr] = true
-		nodes = append(nodes, n)
-	}
-
-	client := &http.Client{Timeout: 2 * time.Second}
-	if resp, err := client.Get("https://bedrocknode.net/api/nodes"); err == nil {
-		if resp.StatusCode == http.StatusOK {
-			var remoteNodes []RegionNode
-			if json.NewDecoder(resp.Body).Decode(&remoteNodes) == nil {
-				for _, rn := range remoteNodes {
-					if rn.ControlAddr == "" && rn.WebURL != "" {
-						rn = resolveNodeInput(rn.WebURL)
-					}
-					addNode(rn)
-				}
-			}
-		}
-		resp.Body.Close()
-	}
-
-	for _, n := range defaultRegionNodes {
-		addNode(n)
-	}
-	return nodes
+	return fetchLiveNodes(true)
 }
 
 func validateWebURL(rawURL string) (string, error) {
@@ -1426,24 +1718,59 @@ func validateWebURL(rawURL string) (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
-func candidateTokenPaths() []string {
-	var paths []string
-	if configDir, err := os.UserConfigDir(); err == nil && configDir != "" {
-		paths = append(paths, filepath.Join(configDir, "bedrocknode-tunnel", tokenSaveFile))
-	} else if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
-		paths = append(paths, filepath.Join(homeDir, ".config", "bedrocknode-tunnel", tokenSaveFile))
+func exeDirectory() string {
+	if exe, err := os.Executable(); err == nil {
+		if resolved, err2 := filepath.EvalSymlinks(exe); err2 == nil {
+			return filepath.Dir(resolved)
+		}
+		return filepath.Dir(exe)
 	}
-	return append(paths, tokenSaveFile)
+	return ""
+}
+
+func candidatePathsFor(fileName string, preferConfigDir bool) []string {
+	var paths []string
+	seen := make(map[string]bool)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if !seen[clean] {
+			seen[clean] = true
+			paths = append(paths, clean)
+		}
+	}
+
+	var cfgPath string
+	if configDir, err := os.UserConfigDir(); err == nil && configDir != "" {
+		cfgPath = filepath.Join(configDir, "bedrocknode-tunnel", fileName)
+	} else if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+		cfgPath = filepath.Join(homeDir, ".config", "bedrocknode-tunnel", fileName)
+	}
+
+	if preferConfigDir {
+		add(cfgPath)
+		if dir := exeDirectory(); dir != "" {
+			add(filepath.Join(dir, fileName))
+		}
+		add(fileName)
+	} else {
+		if dir := exeDirectory(); dir != "" {
+			add(filepath.Join(dir, fileName))
+		}
+		add(fileName)
+		add(cfgPath)
+	}
+	return paths
+}
+
+func candidateTokenPaths() []string {
+	return candidatePathsFor(tokenSaveFile, false)
 }
 
 func candidateNodePaths() []string {
-	var paths []string
-	if configDir, err := os.UserConfigDir(); err == nil && configDir != "" {
-		paths = append(paths, filepath.Join(configDir, "bedrocknode-tunnel", nodeSaveFile))
-	} else if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
-		paths = append(paths, filepath.Join(homeDir, ".config", "bedrocknode-tunnel", nodeSaveFile))
-	}
-	return append(paths, nodeSaveFile)
+	return candidatePathsFor(nodeSaveFile, false)
 }
 
 func loadSavedToken() (string, string) {
@@ -1454,7 +1781,8 @@ func loadSavedToken() (string, string) {
 				if saved == "" || strings.HasPrefix(saved, "#") {
 					continue
 				}
-				if isValidToken(saved) {
+				_, tok := splitOptionalNodeToken(saved)
+				if isValidToken(tok) {
 					return saved, p
 				}
 			}
@@ -1464,7 +1792,7 @@ func loadSavedToken() (string, string) {
 }
 
 func saveToken(tok string) string {
-	for _, p := range candidateTokenPaths() {
+	for _, p := range candidatePathsFor(tokenSaveFile, true) {
 		dir := filepath.Dir(p)
 		if dir != "." && dir != "" {
 			if err := os.MkdirAll(dir, 0700); err != nil {
@@ -1495,7 +1823,7 @@ func saveNodeAddr(ctrlAddr string) string {
 	if ctrlAddr == "" {
 		return ""
 	}
-	for _, p := range candidateNodePaths() {
+	for _, p := range candidatePathsFor(nodeSaveFile, true) {
 		dir := filepath.Dir(p)
 		if dir != "." && dir != "" {
 			if err := os.MkdirAll(dir, 0700); err != nil {
@@ -1521,7 +1849,15 @@ func clearSavedTokens() {
 func splitOptionalNodeToken(raw string) (string, string) {
 	s := strings.TrimSpace(raw)
 	if strings.Contains(s, "|") {
-		parts := strings.SplitN(s, "|", 2)
+		parts := strings.Split(s, "|")
+		if len(parts) >= 3 {
+			// Supports stoner-nodes.txt format: NAME | IP:7000 | TOKEN
+			addrPart := strings.TrimSpace(parts[1])
+			tokPart := strings.TrimSpace(parts[2])
+			if addrPart != "" && isValidToken(tokPart) {
+				return resolveNodeInput(addrPart).ControlAddr, tokPart
+			}
+		}
 		nPart := strings.TrimSpace(parts[0])
 		tPart := strings.TrimSpace(parts[1])
 		if nPart != "" && isValidToken(tPart) {
@@ -1722,29 +2058,20 @@ func obtainOrClaimToken(customControl, customWeb, flagToken string) (string, str
 	}
 }
 
-var useLegacyAuth atomic.Bool
-
 func sendTunnelToken(conn net.Conn, token string) (*ServerHandshakeResp, error) {
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	defer conn.SetWriteDeadline(time.Time{})
 
-	var payload []byte
-	sentJSON := false
-	if !useLegacyAuth.Load() {
-		req := ClientHandshakeReq{
-			Token:    token,
-			Version:  version,
-			Client:   "nethernet-client",
-			OS:       runtime.GOOS,
-			Arch:     runtime.GOARCH,
-			WantJSON: true,
-		}
-		if b, err := json.Marshal(req); err == nil {
-			payload = b
-			sentJSON = true
-		}
+	req := ClientHandshakeReq{
+		Token:    token,
+		Version:  version,
+		Client:   "nethernet-client",
+		OS:       runtime.GOOS,
+		Arch:     runtime.GOARCH,
+		WantJSON: true,
 	}
-	if len(payload) == 0 {
+	payload, err := json.Marshal(req)
+	if err != nil || len(payload) == 0 {
 		payload = []byte(token)
 	}
 
@@ -1799,11 +2126,7 @@ func sendTunnelToken(conn net.Conn, token string) (*ServerHandshakeResp, error) 
 	case 0x04:
 		return nil, errInvalidToken
 	default:
-		if sentJSON {
-			useLegacyAuth.Store(true)
-			return nil, errors.New("retrying with legacy token format")
-		}
-		return nil, errInvalidToken
+		return nil, fmt.Errorf("unexpected handshake ack 0x%02x", ack[0])
 	}
 }
 
@@ -1846,10 +2169,16 @@ func runMultiRegionClients(targets []TokenTarget, localSignaling, localUDPIP str
 }
 
 func runRegionWorker(tgt TokenTarget, localSignaling, localUDPIP string, localUDPDefault int) {
+	wasAlreadyActive := false
+
 	for {
-		dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "CONNECTING", false)
+		if !wasAlreadyActive {
+			dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "CONNECTING", false)
+		}
+
 		conn, err := net.DialTimeout("tcp", tgt.ControlAddr, 10*time.Second)
 		if err != nil {
+			wasAlreadyActive = false
 			dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "OFFLINE", false)
 			dash.Logf("[%s] Dial failed (%s). Retrying in 5s...", tgt.Code, tgt.ControlAddr)
 			time.Sleep(5 * time.Second)
@@ -1857,14 +2186,32 @@ func runRegionWorker(tgt TokenTarget, localSignaling, localUDPIP string, localUD
 		}
 		tuneTCPConn(conn)
 
+		// Re-detect LAN IP if boot launched before DHCP finished
+		if localUDPIP == "" || localUDPIP == "127.0.0.1" {
+			if ip := detectOutboundLANIP(); ip != "" && ip != "127.0.0.1" {
+				localUDPIP = ip
+			}
+		}
+
 		hs, err := sendTunnelToken(conn, tgt.Token)
 		if err != nil {
 			conn.Close()
-			dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "OFFLINE", false)
+			if errors.Is(err, errTunnelAlreadyActive) {
+				if !wasAlreadyActive {
+					dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "ALREADY_ACTIVE", false)
+					dash.Logf("[%s] Tunnel already active elsewhere. Standing by.", tgt.Code)
+					wasAlreadyActive = true
+				}
+				time.Sleep(30 * time.Second)
+				continue
+			}
+			wasAlreadyActive = false
 			if errors.Is(err, errInvalidToken) {
-				dash.Logf("[%s] Token not registered on %s (retrying in 30s)", tgt.Code, tgt.Label)
+				dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "AUTH_ERROR", false)
+				dash.Logf("[%s] Token rejected on %s (retrying in 30s)", tgt.Code, tgt.Label)
 				time.Sleep(30 * time.Second)
 			} else {
+				dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "OFFLINE", false)
 				dash.Logf("[%s] Handshake error: %v (retrying in 5s)", tgt.Code, err)
 				time.Sleep(5 * time.Second)
 			}
@@ -1883,13 +2230,18 @@ func runRegionWorker(tgt TokenTarget, localSignaling, localUDPIP string, localUD
 			continue
 		}
 
+		connectedStart := time.Now()
 		stopRawUDP := make(chan struct{})
+		var rawUDPStarted atomic.Bool
+
 		go func() {
 			select {
 			case <-stopRawUDP:
 				return
 			case <-time.After(1500 * time.Millisecond):
 				if !sess.IsClosed() {
+					rawUDPStarted.Store(true)
+					wasAlreadyActive = false
 					dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "ONLINE", false)
 					dash.Logf("[%s] Tunnel ONLINE via %s!", tgt.Code, tgt.Label)
 					runRawUDPFastLane(stopRawUDP, tgt.Code, tgt.ControlAddr, tgt.Token, localUDPIP, localUDPDefault)
@@ -1900,16 +2252,29 @@ func runRegionWorker(tgt TokenTarget, localSignaling, localUDPIP string, localUD
 		for {
 			stream, err := sess.Accept()
 			if err != nil {
+				if time.Since(connectedStart) < 3*time.Second && !rawUDPStarted.Load() {
+					if !wasAlreadyActive {
+						dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "ALREADY_ACTIVE", false)
+						dash.Logf("[%s] Tunnel already active elsewhere. Standing by.", tgt.Code)
+						wasAlreadyActive = true
+					}
+					close(stopRawUDP)
+					_ = sess.Close()
+					time.Sleep(30 * time.Second)
+					goto nextRegionLoop
+				}
+				wasAlreadyActive = false
 				dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "OFFLINE", false)
 				dash.Logf("[%s] Disconnected. Reconnecting...", tgt.Code)
 				break
 			}
-			go handleIncomingStream(stream, localSignaling, localUDPIP, localUDPDefault)
+			go handleIncomingStream(stream, tgt.Code, localSignaling, localUDPIP, localUDPDefault)
 		}
 
 		close(stopRawUDP)
 		_ = sess.Close()
 		time.Sleep(2 * time.Second)
+	nextRegionLoop:
 	}
 }
 
@@ -2088,7 +2453,7 @@ func runClient(customControl, customWeb, flagToken, localSignaling, localUDPIP s
 				dash.Logf("Tunnel disconnected (%v). Reconnecting...", err)
 				break
 			}
-			go handleIncomingStream(stream, localSignaling, localUDPIP, localUDPDefault)
+			go handleIncomingStream(stream, hubInfo.Code, localSignaling, localUDPIP, localUDPDefault)
 		}
 
 		close(stopRawUDP)
@@ -2109,7 +2474,7 @@ func runRawUDPFastLane(stopCh <-chan struct{}, regionCode, controlAddr, token, l
 	tuneUDPConn(rawConn, 8*1024*1024)
 
 	var (
-		sessionsMu sync.Mutex
+		sessionsMu sync.RWMutex
 		sessions   = make(map[rawPlayerKey]*rawLocalSession)
 		activeFlag atomic.Bool
 	)
@@ -2220,52 +2585,56 @@ func runRawUDPFastLane(stopCh <-chan struct{}, regionCode, controlAddr, token, l
 			}
 
 			nowNano := time.Now().UnixNano()
-			sessionsMu.Lock()
+			sessionsMu.RLock()
 			sess, exists := sessions[key]
+			sessionsMu.RUnlock()
 			if !exists {
-				conns := buildLocalUDPCandidates(localUDPIP, targetPort)
-				if len(conns) == 0 {
-					sessionsMu.Unlock()
-					continue
-				}
-				sess = &rawLocalSession{conns: conns}
-				sess.winnerIdx.Store(-1)
-				sess.lastActive.Store(nowNano)
-				sessions[key] = sess
-				dash.ActiveUDP.Add(1)
+				sessionsMu.Lock()
+				sess, exists = sessions[key]
+				if !exists {
+					conns := buildLocalUDPCandidates(localUDPIP, targetPort)
+					if len(conns) == 0 {
+						sessionsMu.Unlock()
+						continue
+					}
+					sess = &rawLocalSession{conns: conns}
+					sess.winnerIdx.Store(-1)
+					sess.lastActive.Store(nowNano)
+					sessions[key] = sess
+					dash.ActiveUDP.Add(1)
 
-				for idx, cc := range conns {
-					go func(i int, c candConn, s *rawLocalSession, k rawPlayerKey) {
-						replyBuf := make([]byte, 65535)
-						outFrame := make([]byte, 65535+9)
-						outFrame[0] = RawUDPMagicData
-						binary.BigEndian.PutUint16(outFrame[1:3], k.pubPort)
-						copy(outFrame[3:7], k.playerIP[:])
-						binary.BigEndian.PutUint16(outFrame[7:9], k.playerPort)
+					for idx, cc := range conns {
+						go func(i int, c candConn, s *rawLocalSession, k rawPlayerKey) {
+							replyBuf := make([]byte, 65535)
+							outFrame := make([]byte, 65535+9)
+							outFrame[0] = RawUDPMagicData
+							binary.BigEndian.PutUint16(outFrame[1:3], k.pubPort)
+							copy(outFrame[3:7], k.playerIP[:])
+							binary.BigEndian.PutUint16(outFrame[7:9], k.playerPort)
 
-						for {
-							_ = c.conn.SetReadDeadline(time.Now().Add(2 * time.Minute))
-							rn, rErr := c.conn.Read(replyBuf)
-							if rErr != nil {
-								errStr := rErr.Error()
-								if strings.Contains(errStr, "forcibly closed") || strings.Contains(errStr, "connection refused") {
-									continue
+							for {
+								rn, rErr := c.conn.Read(replyBuf)
+								if rErr != nil {
+									errStr := rErr.Error()
+									if strings.Contains(errStr, "forcibly closed") || strings.Contains(errStr, "connection refused") {
+										continue
+									}
+									return
 								}
-								return
+								s.lastActive.Store(time.Now().UnixNano())
+								if s.winnerIdx.Swap(int32(i)) == -1 {
+									dash.Logf("[%s] WebRTC UDP connected to Bedrock at %s", regionCode, c.label)
+								}
+								dash.BytesOut.Add(uint64(rn))
+								copy(outFrame[9:9+rn], replyBuf[:rn])
+								_, _ = rawConn.Write(outFrame[:9+rn])
 							}
-							s.lastActive.Store(time.Now().UnixNano())
-							if s.winnerIdx.Swap(int32(i)) == -1 {
-								dash.Logf("[%s] WebRTC UDP connected to Bedrock at %s", regionCode, c.label)
-							}
-							dash.BytesOut.Add(uint64(rn))
-							copy(outFrame[9:9+rn], replyBuf[:rn])
-							_, _ = rawConn.Write(outFrame[:9+rn])
-						}
-					}(idx, cc, sess, key)
+						}(idx, cc, sess, key)
+					}
 				}
+				sessionsMu.Unlock()
 			}
 			sess.lastActive.Store(nowNano)
-			sessionsMu.Unlock()
 
 			wIdx := int(sess.winnerIdx.Load())
 			if wIdx >= 0 && wIdx < len(sess.conns) {
@@ -2279,7 +2648,7 @@ func runRawUDPFastLane(stopCh <-chan struct{}, regionCode, controlAddr, token, l
 	}
 }
 
-func handleIncomingStream(stream net.Conn, localSignaling, localUDPIP string, localUDPDefault int) {
+func handleIncomingStream(stream net.Conn, regionCode, localSignaling, localUDPIP string, localUDPDefault int) {
 	defer stream.Close()
 
 	typeBuf := make([]byte, 1)
@@ -2307,11 +2676,13 @@ func handleIncomingStream(stream net.Conn, localSignaling, localUDPIP string, lo
 
 		localConn, err := net.DialTimeout("tcp", targetSignaling, 5*time.Second)
 		if err != nil {
-			dash.Logf("Local Bedrock server unreachable at %s", targetSignaling)
+			dash.Logf("[%s] Local Bedrock server unreachable at %s", regionCode, targetSignaling)
 			return
 		}
 		defer localConn.Close()
 		tuneTCPConn(localConn)
+
+		oldIPs, newIP := dash.GetRewriteIPs(regionCode)
 
 		var wg sync.WaitGroup
 		wg.Add(2)
@@ -2328,11 +2699,7 @@ func handleIncomingStream(stream net.Conn, localSignaling, localUDPIP string, lo
 		}()
 		go func() {
 			defer wg.Done()
-			buf := make([]byte, 65536)
-			n, _ := io.CopyBuffer(stream, localConn, buf)
-			if n > 0 {
-				dash.BytesOut.Add(uint64(n))
-			}
+			copyAndRewriteSignaling(stream, localConn, oldIPs, newIP)
 			_ = stream.Close()
 		}()
 		wg.Wait()
@@ -2367,7 +2734,6 @@ func handleIncomingStream(stream net.Conn, localSignaling, localUDPIP string, lo
 			go func(i int, c candConn) {
 				buf := make([]byte, 65535)
 				for {
-					_ = c.conn.SetReadDeadline(time.Now().Add(2 * time.Minute))
 					n, err := c.conn.Read(buf)
 					if err != nil {
 						errStr := err.Error()
@@ -2414,4 +2780,126 @@ func handleIncomingStream(stream net.Conn, localSignaling, localUDPIP string, lo
 
 func sessConns(conns []candConn) []candConn {
 	return conns
+}
+
+func replaceAllIPs(src []byte, oldBytes [][]byte, newBytes []byte) []byte {
+	out := src
+	for _, ob := range oldBytes {
+		out = bytes.ReplaceAll(out, ob, newBytes)
+	}
+	return out
+}
+
+func copyAndRewriteSignaling(dst io.Writer, src io.Reader, oldIPs []string, newIP string) {
+	if len(oldIPs) == 0 || newIP == "" {
+		buf := make([]byte, 65536)
+		n, _ := io.CopyBuffer(dst, src, buf)
+		if n > 0 {
+			dash.BytesOut.Add(uint64(n))
+		}
+		return
+	}
+
+	br := bufio.NewReaderSize(src, 65536)
+	var oldBytes [][]byte
+	for _, ip := range oldIPs {
+		if ip != "" && ip != newIP {
+			oldBytes = append(oldBytes, []byte(ip))
+		}
+	}
+	if len(oldBytes) == 0 {
+		buf := make([]byte, 65536)
+		n, _ := io.CopyBuffer(dst, br, buf)
+		if n > 0 {
+			dash.BytesOut.Add(uint64(n))
+		}
+		return
+	}
+	newBytes := []byte(newIP)
+
+	for {
+		peek, err := br.Peek(5)
+		if err != nil {
+			if len(peek) > 0 {
+				rest, _ := io.ReadAll(br)
+				replaced := replaceAllIPs(rest, oldBytes, newBytes)
+				nw, _ := dst.Write(replaced)
+				if nw > 0 {
+					dash.BytesOut.Add(uint64(nw))
+				}
+			}
+			return
+		}
+
+		if !bytes.Equal(peek, []byte("HTTP/")) {
+			buf := make([]byte, 32768)
+			n, rErr := br.Read(buf)
+			if n > 0 {
+				replaced := replaceAllIPs(buf[:n], oldBytes, newBytes)
+				nw, _ := dst.Write(replaced)
+				if nw > 0 {
+					dash.BytesOut.Add(uint64(nw))
+				}
+			}
+			if rErr != nil {
+				return
+			}
+			continue
+		}
+
+		var headerLines []string
+		contentLen := -1
+		for {
+			line, lErr := br.ReadString('\n')
+			if lErr != nil {
+				if line != "" {
+					nw, _ := dst.Write([]byte(line))
+					if nw > 0 {
+						dash.BytesOut.Add(uint64(nw))
+					}
+				}
+				return
+			}
+			trimmed := strings.TrimRight(line, "\r\n")
+			if trimmed == "" {
+				break
+			}
+			if strings.HasPrefix(strings.ToLower(trimmed), "content-length:") {
+				valStr := strings.TrimSpace(trimmed[len("content-length:"):])
+				if v, convErr := strconv.Atoi(valStr); convErr == nil {
+					contentLen = v
+				}
+			}
+			headerLines = append(headerLines, trimmed)
+		}
+
+		var body []byte
+		if contentLen > 0 {
+			body = make([]byte, contentLen)
+			_, rErr := io.ReadFull(br, body)
+			if rErr != nil {
+				return
+			}
+			body = replaceAllIPs(body, oldBytes, newBytes)
+		}
+
+		var outBuf bytes.Buffer
+		for _, h := range headerLines {
+			if contentLen >= 0 && strings.HasPrefix(strings.ToLower(h), "content-length:") {
+				outBuf.WriteString(fmt.Sprintf("Content-Length: %d\r\n", len(body)))
+			} else {
+				outBuf.WriteString(h + "\r\n")
+			}
+		}
+		outBuf.WriteString("\r\n")
+		outBuf.Write(body)
+
+		nw, wErr := dst.Write(outBuf.Bytes())
+		if nw > 0 {
+			dash.BytesOut.Add(uint64(nw))
+		}
+		if wErr != nil {
+			return
+		}
+	}
 }
