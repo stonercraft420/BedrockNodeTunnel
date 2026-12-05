@@ -44,24 +44,29 @@ func TestTokenPathOrderAndRoundTrip(t *testing.T) {
 	t.Setenv("AppData", home)
 
 	paths := candidateTokenPaths()
-	if len(paths) < 2 || paths[len(paths)-1] != tokenSaveFile {
-		t.Fatalf("legacy path must come last: %v", paths)
+	if len(paths) < 2 || !strings.Contains(paths[len(paths)-1], "bedrocknode-tunnel") {
+		t.Fatalf("config dir fallback must come last: %v", paths)
 	}
 
 	wd, _ := os.Getwd()
 	defer os.Chdir(wd)
 	os.Chdir(t.TempDir())
 
-	if err := os.WriteFile(tokenSaveFile, []byte("stale-cwd"), 0600); err != nil {
-		t.Fatal(err)
-	}
 	saved := saveToken("fresh-config")
 	if saved == "" || saved == tokenSaveFile {
 		t.Fatalf("token should be saved in the config dir, got %q", saved)
 	}
 	if got, from := loadSavedToken(); got != "fresh-config" || from != saved {
-		t.Fatalf("config token must win over stale cwd token, got %q from %q", got, from)
+		t.Fatalf("config token should load when no local file exists, got %q from %q", got, from)
 	}
+
+	if err := os.WriteFile(tokenSaveFile, []byte("local-override"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, from := loadSavedToken(); got != "local-override" || from != tokenSaveFile {
+		t.Fatalf("local cwd token must win over config dir token, got %q from %q", got, from)
+	}
+
 	clearSavedTokens()
 	if got, _ := loadSavedToken(); got != "" {
 		t.Fatalf("tokens not cleared, still got %q", got)
