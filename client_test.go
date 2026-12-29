@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIsValidToken(t *testing.T) {
@@ -96,5 +97,80 @@ func TestFramedPacketRoundTrip(t *testing.T) {
 	}
 	if err := writeFramedPacket(&buf, make([]byte, 70000)); err == nil {
 		t.Fatal("oversized packet must be rejected")
+	}
+}
+
+func TestResolveNodeInputBuiltins(t *testing.T) {
+	liveNodesMu.Lock()
+	liveRegionNodes = append([]RegionNode(nil), defaultRegionNodes...)
+	liveNodesFetched = time.Now()
+	liveNodesMu.Unlock()
+
+	cases := map[string]struct {
+		code string
+		ctrl string
+	}{
+		"CHI":     {"CHI", "45.63.71.52:7000"},
+		"chicago": {"CHI", "45.63.71.52:7000"},
+		"midwest": {"CHI", "45.63.71.52:7000"},
+		"mtrl":    {"US", "51.222.142.179:7000"},
+		"dallas":  {"TX", "216.128.129.60:7000"},
+	}
+	for in, want := range cases {
+		got := resolveNodeInput(in)
+		if got.Code != want.code || got.ControlAddr != want.ctrl {
+			t.Errorf("resolveNodeInput(%q) = (%s, %s), want (%s, %s)", in, got.Code, got.ControlAddr, want.code, want.ctrl)
+		}
+	}
+}
+
+type countingWriter struct {
+	buf    bytes.Buffer
+	writes int
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	c.writes++
+	return c.buf.Write(p)
+}
+
+func TestFramedPacketSingleWriteAndInto(t *testing.T) {
+	cw := &countingWriter{}
+	small := []byte("bedrock-udp-packet")
+	if err := writeFramedPacket(cw, small); err != nil {
+		t.Fatal(err)
+	}
+	if cw.writes != 1 {
+		t.Fatalf("expected 1 write for small packet, got %d", cw.writes)
+	}
+
+	large := bytes.Repeat([]byte("X"), 4096)
+	if err := writeFramedPacket(cw, large); err != nil {
+		t.Fatal(err)
+	}
+	if cw.writes != 2 {
+		t.Fatalf("expected 2 total writes after large packet, got %d", cw.writes)
+	}
+
+	reuse := make([]byte, 65535)
+	got1, err := readFramedPacketInto(&cw.buf, reuse)
+	if err != nil || !bytes.Equal(got1, small) {
+		t.Fatalf("readFramedPacketInto small failed: %v", err)
+	}
+	got2, err := readFramedPacketInto(&cw.buf, reuse)
+	if err != nil || !bytes.Equal(got2, large) {
+		t.Fatalf("readFramedPacketInto large failed: %v", err)
+	}
+}
+
+func TestReplaceAllIPs(t *testing.T) {
+	in := []byte("candidate:1 1 udp 100 51.222.142.179 47334 typ host")
+	unchanged := replaceAllIPs(in, [][]byte{[]byte("1.2.3.4")}, []byte("45.63.71.52"))
+	if !bytes.Equal(unchanged, in) {
+		t.Fatalf("unexpected change: %q", unchanged)
+	}
+	changed := replaceAllIPs(in, [][]byte{[]byte("51.222.142.179")}, []byte("45.63.71.52"))
+	if !bytes.Contains(changed, []byte("45.63.71.52")) || bytes.Contains(changed, []byte("51.222.142.179")) {
+		t.Fatalf("replacement failed: %q", changed)
 	}
 }
