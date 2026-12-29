@@ -1,1 +1,9 @@
 dist/
+*.bak
+*.bak.*
+tunnel.log
+bds_paths.json
+bedrocknode-token.txt
+bedrocknode-node.txt
+bedrocknode-doctor*.txt
+nethernet-client-dev.exe
