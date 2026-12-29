@@ -79,8 +79,8 @@ func main() {
 		if t == "" {
 			continue
 		}
-		if t != "deb" && t != "arch" && t != "windows" {
-			log.Fatalf("unknown target %q, expected deb, arch or windows", t)
+		if t != "deb" && t != "arch" && t != "linux" && t != "windows" {
+			log.Fatalf("unknown target %q, expected deb, arch, linux or windows", t)
 		}
 		c.Targets[t] = true
 	}
@@ -167,7 +167,7 @@ func run(c config) error {
 		}
 	}
 
-	if c.Targets["deb"] {
+	if c.Targets["linux"] || c.Targets["deb"] {
 		for _, arch := range []string{"amd64", "arm64"} {
 			// Standalone Linux binary required by install.sh
 			rawBinName := fmt.Sprintf("%s-linux-%s", binName, arch)
@@ -178,12 +178,14 @@ func run(c config) error {
 			}
 			outputs = append(outputs, rawBinPath)
 
-			debPath := filepath.Join(c.OutDir, fmt.Sprintf("%s_%s_%s.deb", pkgName, c.Version, arch))
-			log.Printf("packaging %s", filepath.Base(debPath))
-			if err := writeDeb(c, arch, rawBinPath, debPath); err != nil {
-				return err
+			if c.Targets["deb"] {
+				debPath := filepath.Join(c.OutDir, fmt.Sprintf("%s_%s_%s.deb", pkgName, c.Version, arch))
+				log.Printf("packaging %s", filepath.Base(debPath))
+				if err := writeDeb(c, arch, rawBinPath, debPath); err != nil {
+					return err
+				}
+				outputs = append(outputs, debPath)
 			}
-			outputs = append(outputs, debPath)
 		}
 	}
 
@@ -206,6 +208,14 @@ func run(c config) error {
 			return err
 		}
 		outputs = append(outputs, pkgbuild)
+	}
+
+	if b, err := os.ReadFile("COMMANDS.txt"); err == nil {
+		cmdDst := filepath.Join(c.OutDir, "COMMANDS.txt")
+		if err := os.WriteFile(cmdDst, b, 0644); err != nil {
+			return err
+		}
+		outputs = append(outputs, cmdDst)
 	}
 
 	var sums strings.Builder
