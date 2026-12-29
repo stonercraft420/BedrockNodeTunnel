@@ -92,11 +92,11 @@ curl -fsSL https://raw.githubusercontent.com/stonercraft420/BedrockNodeTunnel/ma
 
 * **Debian / Ubuntu (`amd64`):**
   ```bash
-  sudo apt install ./bedrocknode-tunnel_1.4.2_amd64.deb
+  sudo apt install ./bedrocknode-tunnel_1.4.4_amd64.deb
   ```
 * **Debian / Ubuntu / Raspberry Pi (`arm64`):**
   ```bash
-  sudo apt install ./bedrocknode-tunnel_1.4.2_arm64.deb
+  sudo apt install ./bedrocknode-tunnel_1.4.4_arm64.deb
   ```
 * **Standalone Linux Binary (`amd64`):**
   ```bash
@@ -104,7 +104,7 @@ curl -fsSL https://raw.githubusercontent.com/stonercraft420/BedrockNodeTunnel/ma
   ```
   *(Swap `amd64` for `arm64` on Raspberry Pi / ARM Linux servers.)*
 * **Arch Linux / Manjaro:**
-  Download `PKGBUILD` and `bedrocknode-tunnel-1.4.2.tar.gz` into the same folder and run:
+  Download `PKGBUILD` and `bedrocknode-tunnel-1.4.4.tar.gz` into the same folder and run:
   ```bash
   makepkg -si
   ```
@@ -126,12 +126,15 @@ curl -fsSL https://raw.githubusercontent.com/stonercraft420/BedrockNodeTunnel/ma
 nethernet-client --help                       # Show all available flags
 nethernet-client -version                     # Print installed version
 nethernet-client -reset-token                 # Clear saved token and claim a new one
-nethernet-client -node CALI                   # Connect to a specific hub (US, TX, CALI, UK, BR, ASIA, OC)
+nethernet-client -node CALI                   # Connect to a specific hub (US, CHI, TX, CALI, UK, BR, ASIA, OC)
 nethernet-client -nodes US,TX,CALI            # Connect to multiple hubs simultaneously
 nethernet-client -nodes all                   # Connect to all active hubs
 nethernet-client -local-http 127.0.0.1:19134  # Forward to a custom local Bedrock port
+nethernet-client -check-bds auto              # Inspect Bedrock server.properties or Geyser config.yml
+nethernet-client -doctor                      # Export redacted diagnostics report for support
 ```
 
+* **Full Command Reference:** See [COMMANDS.md](COMMANDS.md) (or `COMMANDS.txt` in the release assets) for all 16 CLI flags, regional hub aliases, and BDS/Geyser examples.
 * **Saved Token Priority:** Local folder next to `nethernet-client` (`bedrocknode-token.txt`, checked first — ideal for multi-region & Task Scheduler) → `~/.config/bedrocknode-tunnel/bedrocknode-token.txt` (Linux) or `%AppData%\bedrocknode-tunnel\bedrocknode-token.txt` (Windows).
 
 ---
