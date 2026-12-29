@@ -1,0 +1,209 @@
+========================================================================
+  BEDROCK NODE TUNNEL CLIENT (v1.4.4) - COMPLETE COMMAND REFERENCE
+  Dashboard: https://bedrocknode.net
+  Linux/OMV/AMP/Crafty/Docker Guide:
+  https://bedrocknode.net/guides/linux-omv-amp-crafty-docker
+========================================================================
+
+NOTE ON COMMAND NAMES:
+  * Installed via install.ps1 (Windows) or install.sh/.deb (Linux):
+      nethernet-client
+  * Standalone file downloaded into a folder:
+      Windows PowerShell: .\nethernet-client.exe
+      Linux Bash:         ./nethernet-client
+
+------------------------------------------------------------------------
+1. INSTALL, UPDATE & UNINSTALL
+------------------------------------------------------------------------
+  [Windows PowerShell]
+    Install / Update:
+      irm https://raw.githubusercontent.com/stonercraft420/BedrockNodeTunnel/main/install.ps1 | iex
+
+  [Linux Bash]
+    Install / Update:
+      curl -fsSL https://raw.githubusercontent.com/stonercraft420/BedrockNodeTunnel/main/install.sh | bash
+
+    Uninstall (keeps saved token):
+      curl -fsSL https://raw.githubusercontent.com/stonercraft420/BedrockNodeTunnel/main/install.sh | bash -s -- uninstall
+
+    Uninstall (removes token & data too):
+      curl -fsSL https://raw.githubusercontent.com/stonercraft420/BedrockNodeTunnel/main/install.sh | bash -s -- uninstall --purge-data
+
+    Manual Linux Packages:
+      Debian/Ubuntu (amd64): sudo apt install ./bedrocknode-tunnel_1.4.4_amd64.deb
+      Debian/Ubuntu/Pi(arm): sudo apt install ./bedrocknode-tunnel_1.4.4_arm64.deb
+      Arch / Manjaro:        makepkg -si  (PKGBUILD + .tar.gz in same folder)
+
+------------------------------------------------------------------------
+2. EVERYDAY COMMANDS (START, RE-ATTACH, STOP, VERSION, HELP)
+------------------------------------------------------------------------
+  [Windows PowerShell]
+    Start or re-attach live view: .\nethernet-client.exe
+    Check version:                .\nethernet-client.exe -version
+    Show all flags:               .\nethernet-client.exe --help
+    Check if running:             Get-Process nethernet-client* -ErrorAction SilentlyContinue
+    Stop running client:          Stop-Process -Name "nethernet-client*" -Force
+
+  [Linux Bash]
+    Start or re-attach live view: nethernet-client
+    Check version:                nethernet-client -version
+    Show all flags:               nethernet-client --help
+    Check if running:             pgrep -a nethernet-client
+    Stop running client:          systemctl --user stop bedrocknode-tunnel 2>/dev/null; killall nethernet-client 2>/dev/null
+
+  LIVE RE-ATTACH (like screen -r):
+    Running nethernet-client while a tunnel is already active opens a
+    live status view on 127.0.0.1:47339. Press Ctrl+C to detach without
+    stopping the background tunnel.
+
+------------------------------------------------------------------------
+3. DIAGNOSTICS & CONFIG CHECKS (-doctor & -check-bds)
+------------------------------------------------------------------------
+  Exports a redacted support report (tokens auto-scrubbed) and checks
+  Bedrock server.properties or Geyser config.yml for UDP/NetherNet issues.
+
+  [Windows PowerShell]
+    Full doctor + auto config check (best all-in-one command):
+      .\nethernet-client.exe -doctor -check-bds auto
+
+    Doctor diagnostics only (saves bedrocknode-doctor-<port>.txt):
+      .\nethernet-client.exe -doctor
+
+    Doctor for a 2nd server + specific config + custom output file:
+      .\nethernet-client.exe -doctor -check-bds "C:\Servers\BDS2\server.properties" -local-http 127.0.0.1:19134 -doctor-out bds2-doctor.txt
+
+    Config check only (auto-find):
+      .\nethernet-client.exe -check-bds auto
+
+    Config check on a specific Bedrock or Geyser file:
+      .\nethernet-client.exe -check-bds "C:\Servers\Paper\plugins\Geyser-Spigot\config.yml"
+
+  [Linux Bash]
+    Full doctor + auto config check (best all-in-one command):
+      nethernet-client -doctor -check-bds auto
+
+    Doctor diagnostics only (saves bedrocknode-doctor-<port>.txt):
+      nethernet-client -doctor
+
+    Doctor for a 2nd server + specific config + custom output file:
+      nethernet-client -doctor -check-bds "/home/$USER/bds2/server.properties" -local-http 127.0.0.1:19134 -doctor-out bds2-doctor.txt
+
+    Config check only (auto-find):
+      nethernet-client -check-bds auto
+
+    Config check on a specific Bedrock or Geyser file:
+      nethernet-client -check-bds "/home/$USER/server/plugins/Geyser-Spigot/config.yml"
+
+------------------------------------------------------------------------
+4. REGIONAL HUBS & MULTI-REGION LINKING (-node / -nodes)
+------------------------------------------------------------------------
+  US   - US Northeast / Canada (Montreal)  [USEAST, US-EAST, MONTREAL, MTRL]
+  CHI  - US Midwest (Chicago)              [CHICAGO, MIDWEST, US-MIDWEST, IL]
+  TX   - US South / Central (Dallas)       [DALLAS, TEXAS, US-CENTRAL]
+  CALI - US West (California)              [CALIFORNIA, WEST, US-WEST, USW]
+  UK   - Europe (London)                   [LONDON, EU, EUROPE, GB]
+  BR   - South America (Brazil)            [BRAZIL, SA, SOUTHA]
+  ASIA - Asia-Pacific (Singapore)          [SG, SINGAPORE, AP]
+  OC   - Oceania (Sydney)                  [OCEANIA, SYDNEY, AU, AUS, NZ]
+
+  [Windows PowerShell]
+    Specific hub:           .\nethernet-client.exe -node CHI
+    Multi-region (Pro):     .\nethernet-client.exe -nodes US,CHI,TX
+    All hubs (Pro):         .\nethernet-client.exe -nodes all
+    Explicit control addr:  .\nethernet-client.exe -control 45.63.71.52:7000
+    Custom dashboard URL:   .\nethernet-client.exe -web https://bedrocknode.net
+
+  [Linux Bash]
+    Specific hub:           nethernet-client -node CHI
+    Multi-region (Pro):     nethernet-client -nodes US,CHI,TX
+    All hubs (Pro):         nethernet-client -nodes all
+    Explicit control addr:  nethernet-client -control 45.63.71.52:7000
+    Custom dashboard URL:   nethernet-client -web https://bedrocknode.net
+
+------------------------------------------------------------------------
+5. MULTI-SERVER & CUSTOM LOCAL NETWORK FLAGS
+------------------------------------------------------------------------
+  [Windows PowerShell]
+    2nd server on port 19134:    .\nethernet-client.exe -local-http 127.0.0.1:19134
+    Force local LAN UDP IP:      .\nethernet-client.exe -local-udp-ip 192.168.1.50
+    Fallback local UDP port:     .\nethernet-client.exe -local-udp-port 47334
+    Signaling rewrite base IP:   .\nethernet-client.exe -base-ip 51.222.142.179
+
+  [Linux Bash]
+    2nd server on port 19134:    nethernet-client -local-http 127.0.0.1:19134
+    Force local LAN UDP IP:      nethernet-client -local-udp-ip 192.168.1.50
+    Fallback local UDP port:     nethernet-client -local-udp-port 47334
+    Signaling rewrite base IP:   nethernet-client -base-ip 51.222.142.179
+
+------------------------------------------------------------------------
+6. TOKEN MANAGEMENT (-token / -reset-token)
+------------------------------------------------------------------------
+  Token lookup order (when -token is omitted):
+    1) Same folder as binary: bedrocknode-token.txt (best for Task Scheduler)
+    2) User config directory:
+       Windows: %AppData%\bedrocknode-tunnel\bedrocknode-token.txt
+       Linux:   ~/.config/bedrocknode-tunnel/bedrocknode-token.txt
+
+  [Windows PowerShell]
+    Reset token & re-claim:  .\nethernet-client.exe -reset-token
+    Run with explicit token: .\nethernet-client.exe -token YOUR_TOKEN_HERE
+    Open token folder:       explorer "$env:APPDATA\bedrocknode-tunnel"
+
+  [Linux Bash]
+    Reset token & re-claim:  nethernet-client -reset-token
+    Run with explicit token: nethernet-client -token YOUR_TOKEN_HERE
+    List token folder:       ls -la ~/.config/bedrocknode-tunnel/
+
+------------------------------------------------------------------------
+7. LINUX BACKGROUND SERVICE (systemd)
+------------------------------------------------------------------------
+  (Claim your tunnel once interactively first, then run these)
+
+  Start & auto-start on boot:
+    systemctl --user enable --now bedrocknode-tunnel
+
+  Keep running after SSH logout (headless Linux / Pi / OMV):
+    sudo loginctl enable-linger $USER
+
+  Status / Restart / Stop:
+    systemctl --user status bedrocknode-tunnel
+    systemctl --user restart bedrocknode-tunnel
+    systemctl --user stop bedrocknode-tunnel
+
+  Live logs (Ctrl+C to exit):
+    journalctl --user -u bedrocknode-tunnel -f
+
+  Disable auto-start:
+    systemctl --user disable --now bedrocknode-tunnel
+
+------------------------------------------------------------------------
+8. AUTOMATION / GUI WRAPPER MODE (-json / -handshake-json)
+------------------------------------------------------------------------
+  [Windows PowerShell]
+    .\nethernet-client.exe -json -node CHI
+    .\nethernet-client.exe -handshake-json '{\"token\":\"YOUR_TOKEN\",\"node\":\"CHI\",\"local_http\":\"127.0.0.1:19132\"}'
+
+  [Linux Bash]
+    nethernet-client -json -node CHI
+    nethernet-client -handshake-json '{"token":"YOUR_TOKEN","node":"CHI","local_http":"127.0.0.1:19132"}'
+
+------------------------------------------------------------------------
+9. TROUBLESHOOTING QUICK FIXES
+------------------------------------------------------------------------
+  * UNREACHABLE (Local TCP <addr> not responding):
+    Start your Minecraft server or pass -local-http 127.0.0.1:<port>.
+
+  * Red UDP WARNING ("Door Error"):
+    Run -check-bds auto to check server-udp-ports in server.properties
+    (or Geyser config.yml). On Crafty/Docker, verify both TCP and UDP
+    gameplay ports are mapped to the container.
+
+  * ALREADY_ACTIVE (Standing By):
+    Another tunnel with the same token is already online. Stop the old
+    instance, or run nethernet-client alone to attach to it.
+
+  * Linux "Text file busy" during manual update:
+    systemctl --user stop bedrocknode-tunnel.service 2>/dev/null; killall nethernet-client 2>/dev/null
+
+  * Interrupted dpkg / .deb install on Debian/Ubuntu:
+    sudo dpkg --remove --force-remove-reinstreq bedrocknode-tunnel 2>/dev/null
