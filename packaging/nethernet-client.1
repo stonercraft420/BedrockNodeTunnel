@@ -1,15 +1,23 @@
-.TH NETHERNET-CLIENT 1 "November 2026" "bedrocknode-tunnel" "User Commands"
+.TH NETHERNET-CLIENT 1 "December 2026" "bedrocknode-tunnel" "User Commands"
 .SH NAME
 nethernet-client \- Bedrock Node Tunnel client
 .SH SYNOPSIS
 .B nethernet-client
 [\fIOPTIONS\fR]
 .SH DESCRIPTION
-Connects a local Minecraft Bedrock Dedicated Server to the Bedrock Node Tunnel
-relay so that players can join without port forwarding.
+Connects a local Minecraft Bedrock Dedicated Server or GeyserMC server to the
+Bedrock Node Tunnel relay so players can join without port forwarding.
 On the first run the client prints a claim link, waits until the tunnel is
 claimed in the web dashboard, and saves the resulting token for later runs.
+Running \fBnethernet-client\fR again while a tunnel is already active attaches a
+live status viewer (press Ctrl+C to detach without stopping the tunnel).
 .SH OPTIONS
+.TP
+.BI \-node " REGION|HOST"
+Regional hub code (US, CHI, TX, CALI, UK, BR, ASIA, OC) or custom VPS domain/IP.
+.TP
+.BI \-nodes " LIST|all"
+Comma-separated regional hubs to connect simultaneously (e.g. US,CHI,TX or all).
 .TP
 .BI \-token " TOKEN"
 Tunnel token. When omitted, the saved token is used, or a new tunnel is claimed.
@@ -18,26 +26,44 @@ Tunnel token. When omitted, the saved token is used, or a new tunnel is claimed.
 Delete the saved token and claim a new tunnel.
 .TP
 .BI \-control " HOST:PORT"
-Relay control address.
+Relay control address (auto-detected across hubs when empty).
 .TP
 .BI \-web " URL"
-Web dashboard URL used for claiming a tunnel.
+Web dashboard URL used for claiming a tunnel (default https://bedrocknode.net).
 .TP
 .BI \-local\-http " HOST:PORT"
-Local Bedrock TCP target (default 127.0.0.1:19132).
+Local Bedrock or Geyser TCP signaling target (default 127.0.0.1:19132).
 .TP
 .BI \-local\-udp\-ip " IP"
-Local IP used for Bedrock UDP traffic. Detected automatically when empty.
+Local LAN IP used for Bedrock/Geyser UDP traffic (auto-detected when empty).
 .TP
 .BI \-local\-udp\-port " PORT"
 Fallback local UDP port (default 47334).
 .TP
+.BI \-base\-ip " IP"
+Optional primary IP to rewrite in signaling (auto-detected when empty).
+.TP
+.B \-doctor
+Run local and hub diagnostics and export a redacted report file.
+.TP
+.BI \-check\-bds " PATH|auto"
+Inspect a Bedrock server.properties or Geyser config.yml for NetherNet issues.
+.TP
+.BI \-doctor\-out " FILE"
+Custom output path for the \-doctor report.
+.TP
+.B \-json
+Output machine-readable JSON events to stdout for GUI wrappers.
+.TP
+.BI \-handshake\-json " JSON"
+Optional JSON startup config payload (implies \-json).
+.TP
 .B \-version
-Print the version and exit.
+Print the client version and exit.
 .SH FILES
 .TP
 .I ~/.config/bedrocknode-tunnel/bedrocknode-token.txt
-Saved tunnel token.
+Saved tunnel token (overridden by a local bedrocknode-token.txt beside the binary).
 .SH SERVICE
 A systemd user unit is installed. Claim a tunnel once by running
 .B nethernet-client
