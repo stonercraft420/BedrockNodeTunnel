@@ -46,7 +46,7 @@ const (
 	handshakeHint        = 5
 )
 
-var version = "v1.4.2"
+var version = "v1.4.4"
 
 var (
 	errInvalidToken        = errors.New("invalid auth token rejected by server")
@@ -126,9 +126,15 @@ type ConsoleDashboard struct {
 	Regions       map[string]*RegionStatus
 	Tunnels       []TunnelDisplay
 
-	ActiveUDP atomic.Int32
-	BytesIn   atomic.Uint64
-	BytesOut  atomic.Uint64
+	ActiveUDP  atomic.Int32
+	BytesIn    atomic.Uint64
+	BytesOut   atomic.Uint64
+	UDPRefused atomic.Uint64
+
+	UDPRefusedPort     int
+	UDPRefusedAt       time.Time
+	lastUDPRefusedLog  time.Time
+	lastUDPRefusedPort int
 }
 
 var dash = &ConsoleDashboard{
@@ -600,6 +606,7 @@ func (d *ConsoleDashboard) SetClaimMode(code string, nodes []RegionNode) {
 
 func (d *ConsoleDashboard) Logf(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
+	appendRollingLog(msg)
 	msg = strings.TrimPrefix(msg, "[Bedrock Node Tunnel] ")
 	msg = strings.TrimPrefix(msg, "[Tunnel Client] ")
 
@@ -756,7 +763,7 @@ func padBoxLine(content string, width int) string {
 	if pad < 0 {
 		pad = 0
 	}
-	return "  " + cCyan + "║" + cReset + content + strings.Repeat(" ", pad) + cCyan + "║" + cReset + "\n"
+	return "  " + cGray + "\u2502" + cReset + content + strings.Repeat(" ", pad) + cGray + "\u2502" + cReset + "\n"
 }
 
 func formatBytes(b uint64) string {
@@ -772,14 +779,41 @@ func formatBytes(b uint64) string {
 	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGTPE"[exp])
 }
 
+func (d *ConsoleDashboard) ReportUDPRefused(regionCode string, targetPort int) {
+	hits := d.UDPRefused.Add(1)
+	now := time.Now()
+	shouldLog := false
+	d.mu.Lock()
+	d.UDPRefusedPort = targetPort
+	d.UDPRefusedAt = now
+	if now.Sub(d.lastUDPRefusedLog) >= 15*time.Second || d.lastUDPRefusedPort != targetPort {
+		d.lastUDPRefusedLog = now
+		d.lastUDPRefusedPort = targetPort
+		shouldLog = true
+	}
+	d.mu.Unlock()
+	if shouldLog {
+		d.Logf("[%s] WARN: Local UDP :%d refused (%d hits) — check BDS server-udp-ports / Docker map", regionCode, targetPort, hits)
+	}
+}
+
+func (d *ConsoleDashboard) ClearUDPRefused(targetPort int) {
+	d.mu.Lock()
+	if d.UDPRefusedPort == targetPort {
+		d.UDPRefusedPort = 0
+		d.UDPRefusedAt = time.Time{}
+	}
+	d.mu.Unlock()
+}
+
 func (d *ConsoleDashboard) BuildFrame(footer string) string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	const boxW = 92
-	borderTop := "  " + cCyan + "╔" + strings.Repeat("═", boxW) + "╗" + cReset + "\n"
-	borderMid := "  " + cCyan + "╠" + strings.Repeat("═", boxW) + "╣" + cReset + "\n"
-	borderBot := "  " + cCyan + "╚" + strings.Repeat("═", boxW) + "╝" + cReset + "\n"
+	borderTop := "  " + cGray + "\u256d" + strings.Repeat("\u2500", boxW) + "\u256e" + cReset + "\n"
+	borderMid := "  " + cGray + "\u251c" + strings.Repeat("\u2500", boxW) + "\u2524" + cReset + "\n"
+	borderBot := "  " + cGray + "\u2570" + strings.Repeat("\u2500", boxW) + "\u256f" + cReset + "\n"
 
 	var b strings.Builder
 	b.WriteString("\033[H")
@@ -850,6 +884,10 @@ func (d *ConsoleDashboard) BuildFrame(footer string) string {
 	if d.LatestVersion != "" {
 		updateLine := fmt.Sprintf("Update %s available at https://bedrocknode.net", d.LatestVersion)
 		b.WriteString(padBoxLine(fmt.Sprintf("   %-15s :  %s%s%s", "UPDATE NOTICE", cYellow+cBold, updateLine, cReset), boxW))
+	}
+	if d.UDPRefusedPort > 0 && time.Since(d.UDPRefusedAt) < 90*time.Second {
+		warnLine := fmt.Sprintf("Local UDP :%d refused (%d hits) — check BDS UDP ports / Docker", d.UDPRefusedPort, d.UDPRefused.Load())
+		b.WriteString(padBoxLine(fmt.Sprintf("   %-15s :  %s%s%s", "UDP WARNING", cRed+cBold, warnLine, cReset), boxW))
 	}
 	b.WriteString(borderMid)
 
@@ -985,7 +1023,7 @@ func (d *ConsoleDashboard) BuildFrame(footer string) string {
 			b.WriteString(padBoxLine(cBold+"   OWNED SERVERS & REGIONAL TUNNELS"+cReset, boxW))
 			for _, gk := range groupOrder {
 				g := groups[gk]
-				srvBadge := cRed + "● OFFLINE" + cReset
+				srvBadge := cRed + cBold + "● UNREACHABLE" + cReset
 				if g.Up {
 					srvBadge = cGreen + cBold + "● RUNNING" + cReset
 				}
@@ -995,6 +1033,10 @@ func (d *ConsoleDashboard) BuildFrame(footer string) string {
 				}
 				b.WriteString(padBoxLine(fmt.Sprintf("   ▸ %s%s%s %s[%s]%s   %s  %s(%s)%s",
 					cBold+cWhite, g.Name, cReset, cCyan, typeTag, cReset, srvBadge, cGray, g.LocalAddr, cReset), boxW))
+				if !g.Up && g.LocalAddr != "" {
+					b.WriteString(padBoxLine(fmt.Sprintf("     %s⚠  Local TCP %s not responding — start server or check port%s",
+						cYellow, g.LocalAddr, cReset), boxW))
+				}
 
 				for _, e := range g.Entries {
 					addrStr := fmt.Sprintf("%s:%d", e.PublicIP, e.Tunnel.PublicPort)
@@ -1169,6 +1211,12 @@ var defaultRegionNodes = []RegionNode{
 		ControlAddr: "51.222.142.179:7000",
 	},
 	{
+		Code:        "CHI",
+		Name:        "North America Midwest (Chicago Hub)",
+		WebURL:      "https://chicago.bedrocknode.net",
+		ControlAddr: "45.63.71.52:7000",
+	},
+	{
 		Code:        "TX",
 		Name:        "North America (US Texas Hub)",
 		WebURL:      "https://texas.bedrocknode.net",
@@ -1321,7 +1369,7 @@ func main() {
 		handshakeJSON   string
 	)
 
-	flag.StringVar(&nodeFlag, "node", "", "Region code (US, TX, CALI, UK, BR, ASIA, OC) or custom VPS domain/IP")
+	flag.StringVar(&nodeFlag, "node", "", "Region code (US, CHI, TX, CALI, UK, BR, ASIA, OC) or custom VPS domain/IP")
 	flag.StringVar(&nodesFlag, "nodes", "", "Comma-separated regions to connect simultaneously (e.g. US,TX,UK or all)")
 	flag.StringVar(&controlAddr, "control", "", "Bedrock Node Tunnel VPS control address (auto-detected across regions if empty)")
 	flag.StringVar(&webUrl, "web", "https://bedrocknode.net", "Bedrock Node Tunnel Web Dashboard URL")
@@ -1333,6 +1381,12 @@ func main() {
 	flag.StringVar(&baseIPFlag, "base-ip", "", "Optional primary IP to rewrite in signaling (auto-detected across hubs if empty)")
 	flag.BoolVar(&resetToken, "reset-token", false, "Delete the saved tunnel token and claim a new one")
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
+	var runDoctor bool
+	var checkBDS string
+	flag.BoolVar(&runDoctor, "doctor", false, "Run diagnostics and export redacted bedrocknode-doctor.txt")
+	flag.StringVar(&checkBDS, "check-bds", "", "Inspect a Bedrock server.properties file for NetherNet issues (or 'auto')")
+	var doctorOut string
+	flag.StringVar(&doctorOut, "doctor-out", "", "Output file path for -doctor report (defaults to bedrocknode-doctor-<port>.txt)")
 	flag.BoolVar(&jsonMode, "json", false, "Output machine-readable JSON events to stdout (for CraftDroid / GUIs)")
 	flag.StringVar(&handshakeJSON, "handshake-json", "", "Optional JSON config payload (token, node, local_http, local_udp_port)")
 	flag.Parse()
@@ -1340,6 +1394,12 @@ func main() {
 	if showVersion {
 		fmt.Println(version)
 		return
+	}
+	if runDoctor {
+		os.Exit(runDoctorCLI(webUrl, localSignaling, checkBDS, doctorOut))
+	}
+	if checkBDS != "" {
+		os.Exit(runBDSCheckCLI(checkBDS, localSignaling))
 	}
 
 	explicitFlags := make(map[string]bool)
@@ -1617,6 +1677,8 @@ func resolveNodeInput(input string) RegionNode {
 	upper := strings.ToUpper(clean)
 
 	switch upper {
+	case "CHICAGO", "MIDWEST", "US-MIDWEST", "IL":
+		upper = "CHI"
 	case "DALLAS", "TEXAS", "US-CENTRAL", "US-SOUTH":
 		upper = "TX"
 	case "CALIFORNIA", "CALI", "WEST", "US-WEST", "USW", "PALOALTO":
@@ -1629,7 +1691,7 @@ func resolveNodeInput(input string) RegionNode {
 		upper = "ASIA"
 	case "OCEANIA", "SYDNEY", "AU", "AUS", "NZ":
 		upper = "OC"
-	case "USEAST", "US-EAST":
+	case "USEAST", "US-EAST", "MONTREAL", "MTRL":
 		upper = "US"
 	}
 
@@ -1956,7 +2018,7 @@ func buildLocalUDPCandidates(localUDPIP string, targetPort int) []candConn {
 		if err != nil {
 			continue
 		}
-		tuneUDPConn(c, 4*1024*1024)
+		tuneUDPConn(c, 1*1024*1024)
 		conns = append(conns, candConn{label: s.addr, conn: c})
 	}
 	return conns
@@ -2131,16 +2193,38 @@ func sendTunnelToken(conn net.Conn, token string) (*ServerHandshakeResp, error) 
 }
 
 func writeFramedPacket(w io.Writer, payload []byte) error {
-	if len(payload) > 65535 {
-		return fmt.Errorf("packet too large: %d", len(payload))
+	n := len(payload)
+	if n > 65535 {
+		return fmt.Errorf("packet too large: %d", n)
 	}
-	var hdr [2]byte
-	binary.BigEndian.PutUint16(hdr[:], uint16(len(payload)))
-	if _, err := w.Write(hdr[:]); err != nil {
+	if n <= 2046 {
+		var frame [2048]byte
+		binary.BigEndian.PutUint16(frame[:2], uint16(n))
+		copy(frame[2:], payload)
+		_, err := w.Write(frame[:2+n])
 		return err
 	}
-	_, err := w.Write(payload)
+	frame := make([]byte, 2+n)
+	binary.BigEndian.PutUint16(frame[:2], uint16(n))
+	copy(frame[2:], payload)
+	_, err := w.Write(frame)
 	return err
+}
+
+func readFramedPacketInto(r io.Reader, buf []byte) ([]byte, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
+	}
+	length := int(binary.BigEndian.Uint16(hdr[:]))
+	if length > len(buf) {
+		buf = make([]byte, length)
+	}
+	payload := buf[:length]
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return nil, err
+	}
+	return payload, nil
 }
 
 func readFramedPacket(r io.Reader) ([]byte, error) {
@@ -2155,7 +2239,6 @@ func readFramedPacket(r io.Reader) ([]byte, error) {
 	}
 	return payload, nil
 }
-
 func runMultiRegionClients(targets []TokenTarget, localSignaling, localUDPIP string, localUDPDefault int) {
 	var wg sync.WaitGroup
 	for _, t := range targets {
@@ -2169,16 +2252,16 @@ func runMultiRegionClients(targets []TokenTarget, localSignaling, localUDPIP str
 }
 
 func runRegionWorker(tgt TokenTarget, localSignaling, localUDPIP string, localUDPDefault int) {
-	wasAlreadyActive := false
+	var wasAlreadyActive atomic.Bool
 
 	for {
-		if !wasAlreadyActive {
+		if !wasAlreadyActive.Load() {
 			dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "CONNECTING", false)
 		}
 
 		conn, err := net.DialTimeout("tcp", tgt.ControlAddr, 10*time.Second)
 		if err != nil {
-			wasAlreadyActive = false
+			wasAlreadyActive.Store(false)
 			dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "OFFLINE", false)
 			dash.Logf("[%s] Dial failed (%s). Retrying in 5s...", tgt.Code, tgt.ControlAddr)
 			time.Sleep(5 * time.Second)
@@ -2197,15 +2280,15 @@ func runRegionWorker(tgt TokenTarget, localSignaling, localUDPIP string, localUD
 		if err != nil {
 			conn.Close()
 			if errors.Is(err, errTunnelAlreadyActive) {
-				if !wasAlreadyActive {
+				if !wasAlreadyActive.Load() {
 					dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "ALREADY_ACTIVE", false)
 					dash.Logf("[%s] Tunnel already active elsewhere. Standing by.", tgt.Code)
-					wasAlreadyActive = true
+					wasAlreadyActive.Store(true)
 				}
 				time.Sleep(30 * time.Second)
 				continue
 			}
-			wasAlreadyActive = false
+			wasAlreadyActive.Store(false)
 			if errors.Is(err, errInvalidToken) {
 				dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "AUTH_ERROR", false)
 				dash.Logf("[%s] Token rejected on %s (retrying in 30s)", tgt.Code, tgt.Label)
@@ -2241,7 +2324,7 @@ func runRegionWorker(tgt TokenTarget, localSignaling, localUDPIP string, localUD
 			case <-time.After(1500 * time.Millisecond):
 				if !sess.IsClosed() {
 					rawUDPStarted.Store(true)
-					wasAlreadyActive = false
+					wasAlreadyActive.Store(false)
 					dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "ONLINE", false)
 					dash.Logf("[%s] Tunnel ONLINE via %s!", tgt.Code, tgt.Label)
 					runRawUDPFastLane(stopRawUDP, tgt.Code, tgt.ControlAddr, tgt.Token, localUDPIP, localUDPDefault)
@@ -2253,17 +2336,17 @@ func runRegionWorker(tgt TokenTarget, localSignaling, localUDPIP string, localUD
 			stream, err := sess.Accept()
 			if err != nil {
 				if time.Since(connectedStart) < 3*time.Second && !rawUDPStarted.Load() {
-					if !wasAlreadyActive {
+					if !wasAlreadyActive.Load() {
 						dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "ALREADY_ACTIVE", false)
 						dash.Logf("[%s] Tunnel already active elsewhere. Standing by.", tgt.Code)
-						wasAlreadyActive = true
+						wasAlreadyActive.Store(true)
 					}
 					close(stopRawUDP)
 					_ = sess.Close()
 					time.Sleep(30 * time.Second)
 					goto nextRegionLoop
 				}
-				wasAlreadyActive = false
+				wasAlreadyActive.Store(false)
 				dash.UpdateRegionState(tgt.Code, tgt.Label, tgt.ControlAddr, "OFFLINE", false)
 				dash.Logf("[%s] Disconnected. Reconnecting...", tgt.Code)
 				break
@@ -2603,9 +2686,10 @@ func runRawUDPFastLane(stopCh <-chan struct{}, regionCode, controlAddr, token, l
 					sessions[key] = sess
 					dash.ActiveUDP.Add(1)
 
+					sessStart := time.Now()
+					tPort := targetPort
 					for idx, cc := range conns {
-						go func(i int, c candConn, s *rawLocalSession, k rawPlayerKey) {
-							replyBuf := make([]byte, 65535)
+						go func(i int, c candConn, s *rawLocalSession, k rawPlayerKey, udpPort int, started time.Time) {
 							outFrame := make([]byte, 65535+9)
 							outFrame[0] = RawUDPMagicData
 							binary.BigEndian.PutUint16(outFrame[1:3], k.pubPort)
@@ -2613,23 +2697,37 @@ func runRawUDPFastLane(stopCh <-chan struct{}, regionCode, controlAddr, token, l
 							binary.BigEndian.PutUint16(outFrame[7:9], k.playerPort)
 
 							for {
-								rn, rErr := c.conn.Read(replyBuf)
+								rn, rErr := c.conn.Read(outFrame[9:])
 								if rErr != nil {
+									if w := s.winnerIdx.Load(); w != -1 && w != int32(i) {
+										return
+									}
 									errStr := rErr.Error()
 									if strings.Contains(errStr, "forcibly closed") || strings.Contains(errStr, "connection refused") {
+										if s.winnerIdx.Load() == -1 && time.Since(started) >= 800*time.Millisecond {
+											dash.ReportUDPRefused(regionCode, udpPort)
+										}
+										time.Sleep(25 * time.Millisecond)
 										continue
 									}
 									return
 								}
 								s.lastActive.Store(time.Now().UnixNano())
-								if s.winnerIdx.Swap(int32(i)) == -1 {
+								if s.winnerIdx.CompareAndSwap(-1, int32(i)) {
+									dash.ClearUDPRefused(udpPort)
 									dash.Logf("[%s] WebRTC UDP connected to Bedrock at %s", regionCode, c.label)
+									for j, other := range s.conns {
+										if j != i && other.conn != nil {
+											_ = other.conn.Close()
+										}
+									}
+								} else if s.winnerIdx.Load() != int32(i) {
+									return
 								}
 								dash.BytesOut.Add(uint64(rn))
-								copy(outFrame[9:9+rn], replyBuf[:rn])
 								_, _ = rawConn.Write(outFrame[:9+rn])
 							}
-						}(idx, cc, sess, key)
+						}(idx, cc, sess, key, tPort, sessStart)
 					}
 				}
 				sessionsMu.Unlock()
@@ -2646,6 +2744,13 @@ func runRawUDPFastLane(stopCh <-chan struct{}, regionCode, controlAddr, token, l
 			}
 		}
 	}
+}
+
+var tcpCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 65536)
+		return &b
+	},
 }
 
 func handleIncomingStream(stream net.Conn, regionCode, localSignaling, localUDPIP string, localUDPDefault int) {
@@ -2688,8 +2793,9 @@ func handleIncomingStream(stream net.Conn, regionCode, localSignaling, localUDPI
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			buf := make([]byte, 65536)
-			n, _ := io.CopyBuffer(localConn, stream, buf)
+			bufPtr := tcpCopyBufPool.Get().(*[]byte)
+			defer tcpCopyBufPool.Put(bufPtr)
+			n, _ := io.CopyBuffer(localConn, stream, *bufPtr)
 			if n > 0 {
 				dash.BytesIn.Add(uint64(n))
 			}
@@ -2729,6 +2835,7 @@ func handleIncomingStream(stream net.Conn, regionCode, localSignaling, localUDPI
 			winnerIdx atomic.Int32
 		)
 		winnerIdx.Store(-1)
+		yamuxStart := time.Now()
 
 		for idx, cc := range conns {
 			go func(i int, c candConn) {
@@ -2736,15 +2843,29 @@ func handleIncomingStream(stream net.Conn, regionCode, localSignaling, localUDPI
 				for {
 					n, err := c.conn.Read(buf)
 					if err != nil {
+						if w := winnerIdx.Load(); w != -1 && w != int32(i) {
+							return
+						}
 						errStr := err.Error()
 						if strings.Contains(errStr, "forcibly closed") || strings.Contains(errStr, "connection refused") {
+							if winnerIdx.Load() == -1 && time.Since(yamuxStart) >= 800*time.Millisecond {
+								dash.ReportUDPRefused(regionCode, targetPort)
+							}
 							time.Sleep(50 * time.Millisecond)
 							continue
 						}
 						return
 					}
-					if winnerIdx.Swap(int32(i)) == -1 {
+					if winnerIdx.CompareAndSwap(-1, int32(i)) {
+						dash.ClearUDPRefused(targetPort)
 						dash.Logf("Yamux UDP fallback active to %s", c.label)
+						for j, other := range conns {
+							if j != i && other.conn != nil {
+								_ = other.conn.Close()
+							}
+						}
+					} else if winnerIdx.Load() != int32(i) {
+						return
 					}
 					dash.BytesOut.Add(uint64(n))
 					writeMu.Lock()
@@ -2758,26 +2879,24 @@ func handleIncomingStream(stream net.Conn, regionCode, localSignaling, localUDPI
 			}(idx, cc)
 		}
 
+		inBuf := make([]byte, 65535)
 		for {
-			pkt, err := readFramedPacket(stream)
+			pkt, err := readFramedPacketInto(stream, inBuf)
 			if err != nil {
 				break
 			}
 			dash.BytesIn.Add(uint64(len(pkt)))
 			wIdx := int(winnerIdx.Load())
 			if wIdx >= 0 && wIdx < len(conns) {
-				_ = conns[wIdx].conn.SetWriteDeadline(time.Now().Add(2 * time.Minute))
 				_, _ = conns[wIdx].conn.Write(pkt)
 				continue
 			}
 			for _, c := range sessConns(conns) {
-				_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Minute))
 				_, _ = c.conn.Write(pkt)
 			}
 		}
 	}
 }
-
 func sessConns(conns []candConn) []candConn {
 	return conns
 }
@@ -2785,15 +2904,18 @@ func sessConns(conns []candConn) []candConn {
 func replaceAllIPs(src []byte, oldBytes [][]byte, newBytes []byte) []byte {
 	out := src
 	for _, ob := range oldBytes {
-		out = bytes.ReplaceAll(out, ob, newBytes)
+		if bytes.Contains(out, ob) {
+			out = bytes.ReplaceAll(out, ob, newBytes)
+		}
 	}
 	return out
 }
 
 func copyAndRewriteSignaling(dst io.Writer, src io.Reader, oldIPs []string, newIP string) {
 	if len(oldIPs) == 0 || newIP == "" {
-		buf := make([]byte, 65536)
-		n, _ := io.CopyBuffer(dst, src, buf)
+		bufPtr := tcpCopyBufPool.Get().(*[]byte)
+		defer tcpCopyBufPool.Put(bufPtr)
+		n, _ := io.CopyBuffer(dst, src, *bufPtr)
 		if n > 0 {
 			dash.BytesOut.Add(uint64(n))
 		}
@@ -2808,14 +2930,18 @@ func copyAndRewriteSignaling(dst io.Writer, src io.Reader, oldIPs []string, newI
 		}
 	}
 	if len(oldBytes) == 0 {
-		buf := make([]byte, 65536)
-		n, _ := io.CopyBuffer(dst, br, buf)
+		bufPtr := tcpCopyBufPool.Get().(*[]byte)
+		defer tcpCopyBufPool.Put(bufPtr)
+		n, _ := io.CopyBuffer(dst, br, *bufPtr)
 		if n > 0 {
 			dash.BytesOut.Add(uint64(n))
 		}
 		return
 	}
 	newBytes := []byte(newIP)
+	loopBufPtr := tcpCopyBufPool.Get().(*[]byte)
+	defer tcpCopyBufPool.Put(loopBufPtr)
+	loopBuf := *loopBufPtr
 
 	for {
 		peek, err := br.Peek(5)
@@ -2832,10 +2958,9 @@ func copyAndRewriteSignaling(dst io.Writer, src io.Reader, oldIPs []string, newI
 		}
 
 		if !bytes.Equal(peek, []byte("HTTP/")) {
-			buf := make([]byte, 32768)
-			n, rErr := br.Read(buf)
+			n, rErr := br.Read(loopBuf[:32768])
 			if n > 0 {
-				replaced := replaceAllIPs(buf[:n], oldBytes, newBytes)
+				replaced := replaceAllIPs(loopBuf[:n], oldBytes, newBytes)
 				nw, _ := dst.Write(replaced)
 				if nw > 0 {
 					dash.BytesOut.Add(uint64(nw))
@@ -2902,4 +3027,572 @@ func copyAndRewriteSignaling(dst io.Writer, src io.Reader, oldIPs []string, newI
 			return
 		}
 	}
+}
+
+// ============================================================================
+// Phase A Diagnostics: Rolling Log, -check-bds, and -doctor (Auto-Redacted)
+// ============================================================================
+
+var (
+	rollingLogMu   sync.Mutex
+	rollingLogPath string
+)
+
+func resolveRollingLogPath() string {
+	if rollingLogPath != "" {
+		return rollingLogPath
+	}
+	if exe, err := os.Executable(); err == nil {
+		cand := filepath.Join(filepath.Dir(exe), "tunnel.log")
+		if f, err := os.OpenFile(cand, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
+			f.Close()
+			rollingLogPath = cand
+			return cand
+		}
+	}
+	if cfgDir, err := os.UserConfigDir(); err == nil {
+		dir := filepath.Join(cfgDir, "bedrocknode-tunnel")
+		_ = os.MkdirAll(dir, 0700)
+		rollingLogPath = filepath.Join(dir, "tunnel.log")
+		return rollingLogPath
+	}
+	rollingLogPath = "tunnel.log"
+	return rollingLogPath
+}
+
+func appendRollingLog(msg string) {
+	rollingLogMu.Lock()
+	defer rollingLogMu.Unlock()
+
+	p := resolveRollingLogPath()
+	const maxLogBytes = 2 * 1024 * 1024 // 2 MB cap
+	if info, err := os.Stat(p); err == nil && info.Size() >= maxLogBytes {
+		_ = os.Remove(p + ".1")
+		_ = os.Rename(p, p+".1")
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	ts := time.Now().Format("2006-01-02 15:04:05")
+	clean := strings.TrimRight(msg, "\r\n")
+	_, _ = fmt.Fprintf(f, "[%s] %s\n", ts, clean)
+}
+
+func redactSensitiveText(in string) (string, int) {
+	count := 0
+	out := in
+
+	// Redact REGION|IP:PORT|TOKEN or REGION|TOKEN patterns
+	reTok := regexp.MustCompile(`(?i)\b([A-Z]{2,6}\|(?:[^|\s]+\|)?)[A-Za-z0-9_\-]{16,}\b`)
+	out = reTok.ReplaceAllStringFunc(out, func(m string) string {
+		count++
+		parts := strings.Split(m, "|")
+		parts[len(parts)-1] = "[REDACTED_TOKEN]"
+		return strings.Join(parts, "|")
+	})
+
+	// Redact standalone token= / Bearer values
+	reKey := regexp.MustCompile(`(?i)(token[=:\s]+|bearer\s+)[A-Za-z0-9_\-\.]{12,}`)
+	out = reKey.ReplaceAllStringFunc(out, func(m string) string {
+		count++
+		idx := strings.IndexAny(m, "=: ")
+		if idx > 0 {
+			return m[:idx+1] + "[REDACTED]"
+		}
+		return "[REDACTED]"
+	})
+
+	// Redact local OS username from file paths
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		base := filepath.Base(home)
+		if len(base) >= 3 && strings.Contains(out, home) {
+			count++
+			out = strings.ReplaceAll(out, home, strings.Replace(home, base, "[USER]", 1))
+		}
+	}
+	return out, count
+}
+
+func findServerProperties(explicit string) string {
+	if explicit != "" && strings.ToLower(explicit) != "auto" {
+		return explicit
+	}
+	candidates := []string{"server.properties", filepath.Join("..", "server.properties")}
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(dir, "server.properties"),
+			filepath.Join(dir, "..", "server.properties"),
+		)
+	}
+	for _, c := range candidates {
+		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			return c
+		}
+	}
+	return ""
+}
+
+func isJavaServerProperties(props map[string]string) bool {
+	if _, ok := props["transport"]; ok {
+		return false
+	}
+	if _, ok := props["server-udp-ports"]; ok {
+		return false
+	}
+	if _, ok := props["enable-rcon"]; ok {
+		return true
+	}
+	if _, ok := props["query.port"]; ok {
+		return true
+	}
+	if _, ok := props["enforce-secure-profile"]; ok {
+		return true
+	}
+	return props["server-port"] == "25565"
+}
+
+func stripYAMLInlineComment(s string) string {
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case '#':
+			if !inSingle && !inDouble {
+				return strings.TrimSpace(s[:i])
+			}
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+func inspectGeyserConfig(path, localTCP string) []string {
+	var findings []string
+	f, err := os.Open(path)
+	if err != nil {
+		return []string{fmt.Sprintf("[ERROR] Could not open %s: %v", path, err)}
+	}
+	defer f.Close()
+
+	vals := map[string]string{}
+	section := ""
+	subSection := ""
+	subIndent := 0
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		raw := strings.TrimPrefix(sc.Text(), "\uFEFF")
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "-") {
+			continue
+		}
+		indent := 0
+		for _, ch := range raw {
+			if ch == ' ' {
+				indent++
+			} else if ch == '\t' {
+				indent += 2
+			} else {
+				break
+			}
+		}
+		k, v, ok := strings.Cut(trimmed, ":")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = stripYAMLInlineComment(v)
+		v = strings.Trim(v, `"'`)
+
+		if indent == 0 {
+			section = k
+			subSection = ""
+			subIndent = 0
+			if v != "" {
+				vals[k] = v
+			}
+			continue
+		}
+		if v == "" {
+			subSection = k
+			subIndent = indent
+			continue
+		}
+		if subSection != "" && indent > subIndent {
+			vals[section+"."+subSection+"."+k] = v
+		} else {
+			subSection = ""
+			subIndent = 0
+			if section != "" {
+				vals[section+"."+k] = v
+			} else {
+				vals[k] = v
+			}
+		}
+	}
+
+	findings = append(findings, "[INFO] Detected GeyserMC crossplay config (YAML)")
+
+	transport := strings.ToLower(vals["bedrock.transport"])
+	switch transport {
+	case "nethernet":
+		findings = append(findings, "[OK]   bedrock.transport=nethernet")
+	case "both":
+		findings = append(findings, "[OK]   bedrock.transport=both (NetherNet + RakNet)")
+	case "":
+		findings = append(findings, "[WARN] bedrock.transport is missing (Geyser defaults to RakNet; set transport: nethernet for Bedrock 26.60+)")
+	default:
+		findings = append(findings, fmt.Sprintf("[WARN] bedrock.transport=%s (expected nethernet or both for BedrockNode)", transport))
+	}
+
+	addr := strings.ToLower(vals["bedrock.address"])
+	if addr == "127.0.0.1" || addr == "localhost" || addr == "::1" {
+		findings = append(findings, fmt.Sprintf("[WARN] bedrock.address=%s (Geyser NetherNet does not work on loopback; set address: 0.0.0.0)", vals["bedrock.address"]))
+	} else if addr != "" {
+		findings = append(findings, fmt.Sprintf("[OK]   bedrock.address=%s", vals["bedrock.address"]))
+	}
+
+	if strings.EqualFold(vals["bedrock.clone-remote-port"], "true") {
+		findings = append(findings, "[WARN] bedrock.clone-remote-port=true conflicts with built-in TCP signaling (set false and use a dedicated Bedrock port, not 25565)")
+	}
+
+	sigMode := strings.ToLower(vals["bedrock.signaling.mode"])
+	if sigMode == "" {
+		sigMode = strings.ToLower(vals["signaling.mode"])
+	}
+	if strings.EqualFold(vals["bedrock.signaling.stun-discovery"], "true") {
+		findings = append(findings, "[WARN] bedrock.signaling.stun-discovery=true (BedrockNode recommends stun-discovery: false with advertise-addresses)")
+	}
+	if sigMode == "nxs" {
+		findings = append(findings, "[WARN] signaling.mode=nxs uses external signaling instead of local TCP (set signaling.mode: builtin for BedrockNode TCP forwarding)")
+	} else if sigMode != "" {
+		findings = append(findings, fmt.Sprintf("[OK]   signaling.mode=%s", sigMode))
+	}
+
+	_, expectedPort, _ := net.SplitHostPort(localTCP)
+	bedrockPort := vals["bedrock.port"]
+	sigPort := vals["bedrock.signaling.builtin.port"]
+	if sigPort == "" {
+		sigPort = vals["signaling.builtin.port"]
+	}
+	if sigPort == "" {
+		sigPort = vals["signaling.port"]
+	}
+	effectiveTCP := bedrockPort
+	if sigPort != "" {
+		effectiveTCP = sigPort
+	}
+	if effectiveTCP != "" && expectedPort != "" && effectiveTCP != expectedPort {
+		findings = append(findings, fmt.Sprintf("[WARN] Geyser TCP signaling port (%s) does not match tunnel -local-http port (%s)", effectiveTCP, expectedPort))
+	} else if effectiveTCP != "" {
+		findings = append(findings, fmt.Sprintf("[OK]   Geyser TCP signaling port=%s matches tunnel target", effectiveTCP))
+	}
+
+	webrtcPort := vals["bedrock.webrtc-port"]
+	if webrtcPort == "0" {
+		findings = append(findings, "[WARN] bedrock.webrtc-port=0 picks a random port on restart (set your fixed hub UDP port instead)")
+	} else if transport == "both" && (webrtcPort == "" || webrtcPort == bedrockPort) {
+		findings = append(findings, "[WARN] bedrock.transport=both requires bedrock.webrtc-port to be set to a different UDP port than bedrock.port")
+	} else if webrtcPort != "" {
+		findings = append(findings, fmt.Sprintf("[OK]   bedrock.webrtc-port=%s (ensure this matches your hub's assigned UDP port or -local-udp-port)", webrtcPort))
+	} else if bedrockPort != "" {
+		findings = append(findings, fmt.Sprintf("[INFO] bedrock.webrtc-port unset (Geyser uses single UDP port %s; match this to your hub UDP port or set webrtc-port)", bedrockPort))
+	}
+	return findings
+}
+
+func inspectServerProperties(path, localTCP string) []string {
+	lower := strings.ToLower(path)
+	if strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".yaml") {
+		return inspectGeyserConfig(path, localTCP)
+	}
+
+	var findings []string
+	f, err := os.Open(path)
+	if err != nil {
+		return []string{fmt.Sprintf("[ERROR] Could not open %s: %v", path, err)}
+	}
+	defer f.Close()
+
+	props := map[string]string{}
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(strings.TrimPrefix(sc.Text(), "\uFEFF"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			props[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+
+	if isJavaServerProperties(props) {
+		if geyser := findGeyserConfigInDir(filepath.Dir(path)); geyser != "" {
+			return inspectGeyserConfig(geyser, localTCP)
+		}
+		return []string{
+			"[INFO] This looks like a Java Edition server.properties (not Bedrock Dedicated Server).",
+			"[WARN] For Java + GeyserMC crossplay, pass your Geyser config.yml path: -check-bds \"C:\\path\\to\\plugins\\Geyser-Spigot\\config.yml\"",
+		}
+	}
+
+	transport := strings.ToLower(props["transport"])
+	if transport == "" {
+		findings = append(findings, "[WARN] 'transport' is missing (BDS 26.60+ requires transport=nethernet to avoid Error 149)")
+	} else if transport != "nethernet" {
+		findings = append(findings, fmt.Sprintf("[WARN] transport=%s (expected transport=nethernet for BedrockNode)", transport))
+	} else {
+		findings = append(findings, "[OK]   transport=nethernet")
+	}
+
+	_, expectedPort, _ := net.SplitHostPort(localTCP)
+	srvPort := props["server-port"]
+	if srvPort != "" && expectedPort != "" && srvPort != expectedPort {
+		findings = append(findings, fmt.Sprintf("[WARN] server-port=%s does not match tunnel -local-http port (%s)", srvPort, expectedPort))
+	} else if srvPort != "" {
+		findings = append(findings, fmt.Sprintf("[OK]   server-port=%s matches tunnel target", srvPort))
+	}
+
+	if ip := props["server-ip"]; ip != "" && ip != "0.0.0.0" && ip != "127.0.0.1" {
+		findings = append(findings, fmt.Sprintf("[WARN] server-ip=%s (leaving server-ip blank or 0.0.0.0 avoids local loopback issues)", ip))
+	}
+
+	udpPorts := props["server-udp-ports"]
+	if udpPorts == "" {
+		findings = append(findings, "[INFO] server-udp-ports not set (BDS will use defaults; verify they match your dashboard UDP range)")
+	} else {
+		findings = append(findings, fmt.Sprintf("[OK]   server-udp-ports=%s", udpPorts))
+	}
+	return findings
+}
+func runBDSCheckCLI(pathFlag, localTCP string) int {
+	p := findServerPropertiesForTarget(pathFlag, localTCP)
+	if p == "" {
+		fmt.Println("No server.properties found automatically. Pass a path with: nethernet-client -check-bds C:\\path\\to\\server.properties")
+		return 1
+	}
+	fmt.Printf("Checking Bedrock config: %s\n", p)
+	for _, line := range inspectServerProperties(p, localTCP) {
+		fmt.Println(" ", line)
+	}
+	return 0
+}
+
+func tailLines(path string, maxLines int) []string {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	var lines []string
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		lines = append(lines, sc.Text())
+		if len(lines) > maxLines {
+			lines = lines[len(lines)-maxLines:]
+		}
+	}
+	return lines
+}
+
+func runDoctorCLI(webURL, localTCP, bdsPath, outOverride string) int {
+	var b strings.Builder
+	fmt.Fprintf(&b, "=== BedrockNode Tunnel Doctor Report ===\n")
+	fmt.Fprintf(&b, "Generated : %s\n", time.Now().Format(time.RFC3339))
+	fmt.Fprintf(&b, "Version   : %s\n", version)
+	fmt.Fprintf(&b, "OS / Arch : %s/%s\n", runtime.GOOS, runtime.GOARCH)
+	fmt.Fprintf(&b, "Local TCP : %s\n", localTCP)
+	fmt.Fprintf(&b, "Web URL   : %s\n\n", webURL)
+
+	// 1. Local TCP check
+	start := time.Now()
+	conn, err := net.DialTimeout("tcp", localTCP, 2*time.Second)
+	if err != nil {
+		fmt.Fprintf(&b, "[LOCAL TCP] FAIL - %s unreachable (%v)\n", localTCP, err)
+	} else {
+		conn.Close()
+		fmt.Fprintf(&b, "[LOCAL TCP] OK   - %s responded in %v\n", localTCP, time.Since(start).Round(time.Millisecond))
+	}
+
+	// 2. Hub HTTPS /api/version latency check
+	client := &http.Client{Timeout: 4 * time.Second}
+	apiStart := time.Now()
+	resp, err := client.Get(strings.TrimRight(webURL, "/") + "/api/version")
+	if err != nil {
+		fmt.Fprintf(&b, "[HUB API]   FAIL - %v\n", err)
+	} else {
+		body := make([]byte, 64)
+		n, _ := resp.Body.Read(body)
+		resp.Body.Close()
+		fmt.Fprintf(&b, "[HUB API]   OK   - HTTP %d (%s) in %v\n",
+			resp.StatusCode, strings.TrimSpace(string(body[:n])), time.Since(apiStart).Round(time.Millisecond))
+	}
+
+	// 3. Optional server.properties check
+	if p := findServerPropertiesForTarget(bdsPath, localTCP); p != "" {
+		fmt.Fprintf(&b, "\n=== server.properties (%s) ===\n", p)
+		for _, line := range inspectServerProperties(p, localTCP) {
+			fmt.Fprintf(&b, "%s\n", line)
+		}
+	} else {
+		fmt.Fprintf(&b, "\n=== server.properties ===\n(Not found in current/parent folder; pass -check-bds <path> to include)\n")
+	}
+
+	// 4. Recent rolling log lines
+	logPath := resolveRollingLogPath()
+	fmt.Fprintf(&b, "\n=== Recent Log (%s) ===\n", logPath)
+	recent := tailLines(logPath, 80)
+	if len(recent) == 0 {
+		fmt.Fprintf(&b, "(No tunnel.log entries yet)\n")
+	} else {
+		for _, l := range recent {
+			fmt.Fprintf(&b, "%s\n", l)
+		}
+	}
+
+	redacted, nRedacted := redactSensitiveText(b.String())
+	outPath := strings.TrimSpace(outOverride)
+	if outPath == "" {
+		portTag := "default"
+		if _, port, err := net.SplitHostPort(strings.TrimSpace(localTCP)); err == nil && port != "" {
+			portTag = port
+		}
+		outPath = fmt.Sprintf("bedrocknode-doctor-%s.txt", portTag)
+	}
+	if err := os.WriteFile(outPath, []byte(redacted), 0600); err != nil {
+		fmt.Printf("Failed to write %s: %v\n", outPath, err)
+		return 1
+	}
+	fmt.Printf("Doctor report saved to %s (%d sensitive item(s) redacted).\n", outPath, nRedacted)
+	return 0
+}
+
+func bdsMapCachePath() string {
+	return filepath.Join(filepath.Dir(resolveRollingLogPath()), "bds_paths.json")
+}
+
+func loadBDSPathMap() map[string]string {
+	m := map[string]string{}
+	data, err := os.ReadFile(bdsMapCachePath())
+	if err != nil {
+		return m
+	}
+	_ = json.Unmarshal(data, &m)
+	return m
+}
+
+func saveBDSPathForTarget(localTCP, propPath string) {
+	abs, err := filepath.Abs(propPath)
+	if err != nil {
+		return
+	}
+	m := loadBDSPathMap()
+	key := strings.TrimSpace(localTCP)
+	if key == "" {
+		key = "default"
+	}
+	m[key] = abs
+	if raw, err := json.MarshalIndent(m, "", "  "); err == nil {
+		_ = os.WriteFile(bdsMapCachePath(), append(raw, '\n'), 0600)
+	}
+}
+
+func loadCachedBDSPathForTarget(localTCP string) string {
+	m := loadBDSPathMap()
+	keys := []string{strings.TrimSpace(localTCP)}
+	if _, port, err := net.SplitHostPort(strings.TrimSpace(localTCP)); err == nil && port != "" {
+		keys = append(keys, "127.0.0.1:"+port, ":"+port)
+	}
+	keys = append(keys, "default")
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		if p, ok := m[k]; ok && p != "" {
+			if info, err := os.Stat(p); err == nil && !info.IsDir() {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+func findGeyserConfigInDir(dir string) string {
+	patterns := []string{
+		filepath.Join(dir, "plugins", "Geyser-*", "config.yml"),
+		filepath.Join(dir, "config", "Geyser-*", "config.yml"),
+		filepath.Join(dir, "Geyser-*", "config.yml"),
+		filepath.Join(dir, "config.yml"),
+	}
+	for _, pat := range patterns {
+		matches, err := filepath.Glob(pat)
+		if err != nil {
+			continue
+		}
+		for _, m := range matches {
+			if info, err := os.Stat(m); err == nil && !info.IsDir() {
+				if raw, err := os.ReadFile(m); err == nil {
+					txt := string(raw)
+					if strings.Contains(txt, "bedrock:") && (strings.Contains(txt, "remote:") || strings.Contains(txt, "transport:") || strings.Contains(txt, "signaling:")) {
+						return m
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func findServerPropertiesForTarget(explicit, localTCP string) string {
+	clean := strings.TrimSpace(explicit)
+	if clean != "" && !strings.EqualFold(clean, "auto") {
+		if info, err := os.Stat(clean); err == nil {
+			if !info.IsDir() {
+				saveBDSPathForTarget(localTCP, clean)
+				return clean
+			}
+			if geyser := findGeyserConfigInDir(clean); geyser != "" {
+				saveBDSPathForTarget(localTCP, geyser)
+				return geyser
+			}
+			cand := filepath.Join(clean, "server.properties")
+			if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+				saveBDSPathForTarget(localTCP, cand)
+				return cand
+			}
+		}
+		return clean
+	}
+
+	if cached := loadCachedBDSPathForTarget(localTCP); cached != "" {
+		return cached
+	}
+
+	dirs := []string{".", ".."}
+	if exe, err := os.Executable(); err == nil {
+		d := filepath.Dir(exe)
+		dirs = append(dirs, d, filepath.Join(d, ".."))
+	}
+	for _, d := range dirs {
+		if geyser := findGeyserConfigInDir(d); geyser != "" {
+			saveBDSPathForTarget(localTCP, geyser)
+			return geyser
+		}
+		c := filepath.Join(d, "server.properties")
+		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			saveBDSPathForTarget(localTCP, c)
+			return c
+		}
+	}
+	return ""
 }
